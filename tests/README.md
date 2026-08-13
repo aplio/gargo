@@ -67,6 +67,92 @@ cargo test --test render_snapshot_e2e
 UPDATE_RENDER_FIXTURES=1 cargo test --test render_snapshot_e2e
 ```
 
+### 5. Real TypeScript LSP E2E (`real_typescript_lsp_e2e.rs`)
+
+The real-server test is ignored by default because language servers remain
+external dependencies. Install the server outside the repository so the test
+does not create a workspace `node_modules` directory:
+
+```bash
+npm install --prefix /tmp/gargo-typescript-lsp-e2e \
+  typescript@6.0.3 typescript-language-server@5.3.0
+```
+
+Then run the ignored test with an explicit executable path:
+
+```bash
+GARGO_TYPESCRIPT_LANGUAGE_SERVER=/tmp/gargo-typescript-lsp-e2e/node_modules/.bin/typescript-language-server \
+  cargo test --test real_typescript_lsp_e2e -- --ignored --nocapture
+```
+
+It launches the real server over stdio and verifies initialize/capability
+negotiation, the `javascriptreact` and `typescriptreact` `didOpen` wire IDs,
+String member completion, hover, cross-file definition, push diagnostics, and
+graceful shutdown. Normal `cargo test` runs report it as ignored and require no
+Node.js installation.
+
+### 6. Real Java LSP E2E (`java_lsp_e2e.rs`)
+
+This opt-in test launches a real Eclipse JDT Language Server through Gargo's
+stdio client. It waits for project diagnostics, then verifies Java completion,
+hover, definition navigation, and graceful shutdown. It is ignored in the
+normal suite because the server and JDK are external dependencies.
+
+JDT LS currently requires Java 21 or newer. The launcher also requires Python
+3.9 or newer. Install a milestone from the
+[official JDT LS distribution](https://download.eclipse.org/jdtls/milestones/)
+and give each invocation its own workspace data directory; the test supplies
+that final `-data` argument automatically.
+
+The following Linux x86-64 setup is the exact external-tool matrix verified on
+2026-08-13: Eclipse Temurin `21.0.12+8` and JDT LS `1.60.0`. Both archives and
+their extracted contents stay under `/tmp`, outside the repository. The JDK
+URL is pinned to its immutable release asset rather than Adoptium's mutable
+`latest/21` endpoint.
+
+```bash
+curl -fL \
+  'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.12%2B8/OpenJDK21U-jdk_x64_linux_hotspot_21.0.12_8.tar.gz' \
+  -o /tmp/gargo-jdk21.tar.gz
+curl -fL \
+  'https://download.eclipse.org/jdtls/milestones/1.60.0/jdt-language-server-1.60.0-202606262232.tar.gz' \
+  -o /tmp/gargo-jdtls.tar.gz
+
+printf '%s  %s\n' \
+  e4446ff06a276155697597cc0f1b15da004ff083f4964a35271ecee567177370 \
+  /tmp/gargo-jdk21.tar.gz | sha256sum -c -
+printf '%s  %s\n' \
+  e94c303d8198f977930803582738771fd18c52c5492878410bf222b1aa81ef1d \
+  /tmp/gargo-jdtls.tar.gz | sha256sum -c -
+
+mkdir -p /tmp/gargo-jdk21 /tmp/gargo-jdtls
+tar -xzf /tmp/gargo-jdk21.tar.gz \
+  -C /tmp/gargo-jdk21 --strip-components=1
+tar -xzf /tmp/gargo-jdtls.tar.gz -C /tmp/gargo-jdtls
+```
+
+```bash
+GARGO_JDTLS_COMMAND=/tmp/gargo-jdtls/bin/jdtls \
+GARGO_JDTLS_JAVA_HOME=/tmp/gargo-jdk21 \
+cargo test --test java_lsp_e2e \
+  real_jdtls_completes_diagnoses_hovers_and_navigates_java \
+  -- --ignored --nocapture
+```
+
+Optional overrides:
+
+- `GARGO_JDTLS_ARGS_JSON`: JSON string array of launcher arguments, inserted
+  before the generated `-data` pair. This can launch JDT LS through `java`
+  directly by setting the command and the complete upstream JVM/launcher args.
+- `GARGO_JDTLS_E2E_TIMEOUT_SECS`: initialize, import, and feature deadline;
+  defaults to 120 seconds.
+- `GARGO_JDTLS_JAVA_HOME`: forwarded to the server as `JAVA_HOME`. If omitted,
+  the launcher inherits the test process environment.
+
+See the upstream
+[installation and command-line documentation](https://github.com/eclipse-jdtls/eclipse.jdt.ls#installation)
+for the current JDK requirement and launcher options.
+
 ## Running All Tests
 
 ```bash

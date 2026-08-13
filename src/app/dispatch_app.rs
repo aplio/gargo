@@ -58,19 +58,7 @@ impl App {
                 | AppAction::Navigation(NavigationAction::JumpToLineChar { .. })
         );
         match action {
-            AppAction::Buffer(BufferAction::Save) => match self.editor.active_buffer_mut().save() {
-                Ok(msg) => {
-                    debug_log!(&self.config, "save: ok");
-                    self.editor.message = Some(msg);
-                    self.emit_plugin_event(PluginEvent::BufferSaved {
-                        doc_id: self.editor.active_buffer().id,
-                    });
-                }
-                Err(e) => {
-                    debug_log!(&self.config, "save: failed: {}", e);
-                    self.editor.message = Some(format!("Save failed: {}", e));
-                }
-            },
+            AppAction::Buffer(BufferAction::Save) => self.request_save_active_buffer(),
             AppAction::Buffer(BufferAction::OpenSaveBufferAsPopup) => {
                 let default_path = self
                     .editor
@@ -83,6 +71,7 @@ impl App {
                 self.compositor.open_save_as_popup(popup);
             }
             AppAction::Buffer(BufferAction::SaveBufferAs(path)) => {
+                self.pending_lsp_save = None;
                 self.flush_insert_transaction_if_active();
                 self.compositor.apply(UiAction::CloseSaveAsPopup);
 
@@ -99,11 +88,16 @@ impl App {
                     self.project_root.join(input_path)
                 };
 
+                let old_path = self.editor.active_buffer().file_path.clone();
                 match self.editor.active_buffer_mut().save_as(&target_path) {
                     Ok(msg) => {
                         self.editor.refresh_active_buffer_language();
                         self.editor.mark_highlights_dirty();
                         self.editor.message = Some(msg);
+                        self.emit_plugin_event(PluginEvent::BufferPathChanged {
+                            doc_id: self.editor.active_buffer().id,
+                            old_path,
+                        });
                         self.emit_plugin_event(PluginEvent::BufferSaved {
                             doc_id: self.editor.active_buffer().id,
                         });
@@ -141,11 +135,16 @@ impl App {
                     self.project_root.join(input_path)
                 };
 
+                let old_path = self.editor.active_buffer().file_path.clone();
                 match self.editor.active_buffer_mut().rename_file(&target_path) {
                     Ok(msg) => {
                         self.editor.refresh_active_buffer_language();
                         self.editor.mark_highlights_dirty();
                         self.editor.message = Some(msg);
+                        self.emit_plugin_event(PluginEvent::BufferPathChanged {
+                            doc_id: self.editor.active_buffer().id,
+                            old_path,
+                        });
                         self.emit_plugin_event(PluginEvent::BufferSaved {
                             doc_id: self.editor.active_buffer().id,
                         });
@@ -282,7 +281,31 @@ impl App {
                     });
                 }
             }
-            AppAction::Lifecycle(LifecycleAction::Quit) => return true,
+            AppAction::Lifecycle(LifecycleAction::Quit) => {
+                if self.pending_lsp_save.is_some() {
+                    self.editor.message =
+                        Some("Format/save pending; wait or force quit".to_string());
+                    return false;
+                }
+                let mut dirty = self
+                    .editor
+                    .buffers()
+                    .iter()
+                    .filter(|document| document.dirty);
+                if let Some(first) = dirty.next() {
+                    let count = 1 + dirty.count();
+                    let path = first
+                        .file_path
+                        .as_deref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "[scratch]".to_string());
+                    self.editor.message = Some(format!(
+                        "{count} unsaved buffer(s), first: {path}; save them or force quit"
+                    ));
+                    return false;
+                }
+                return true;
+            }
             AppAction::Lifecycle(LifecycleAction::ForceQuit) => return true,
             AppAction::Lifecycle(LifecycleAction::Cancel) => {
                 self.editor.message = Some("Quit".to_string());
@@ -307,7 +330,7 @@ impl App {
                     &self.editor.language_registry,
                     &self.config,
                 );
-                self.compositor.push_palette(palette);
+                self.push_palette(palette);
                 if self.file_index_loading && self.file_list.is_empty() {
                     self.editor.message = Some("Indexing project files...".to_string());
                 }
@@ -332,7 +355,7 @@ impl App {
                     &self.editor.language_registry,
                     &self.config,
                 );
-                self.compositor.push_palette(palette);
+                self.push_palette(palette);
                 if self.file_index_loading && self.file_list.is_empty() {
                     self.editor.message = Some("Indexing project files...".to_string());
                 }
@@ -362,7 +385,7 @@ impl App {
                     })
                     .collect();
                 let palette = Palette::new_buffer_picker(entries);
-                self.compositor.push_palette(palette);
+                self.push_palette(palette);
             }
             AppAction::Workspace(WorkspaceAction::OpenJumpListPicker) => {
                 debug_log!(&self.config, "palette: opened (jumplist picker)");
@@ -394,7 +417,7 @@ impl App {
                     &self.editor.language_registry,
                     &self.config,
                 );
-                self.compositor.push_palette(palette);
+                self.push_palette(palette);
                 if !has_symbols {
                     self.editor.message = Some("No symbols found in active document".to_string());
                 } else if self.file_index_loading && self.file_list.is_empty() {
@@ -407,7 +430,7 @@ impl App {
                 let entries = self.extract_smart_copy_entries();
                 let has_entries = !entries.is_empty();
                 let palette = Palette::new_smart_copy_picker(entries);
-                self.compositor.push_palette(palette);
+                self.push_palette(palette);
                 if !has_entries {
                     self.editor.message = Some(
                         "No class/function/code block sections found in active document"
@@ -438,7 +461,7 @@ impl App {
                     &self.git_status_cache,
                     unsaved_buffers,
                 );
-                self.compositor.push_palette(palette);
+                self.push_palette(palette);
                 if self.file_index_loading && self.file_list.is_empty() {
                     self.editor.message = Some("Indexing project files...".to_string());
                 }
@@ -1498,6 +1521,44 @@ impl App {
                 candidate,
             }) => {
                 self.apply_markdown_link_completion(&candidate);
+            }
+            AppAction::Integration(IntegrationAction::ApplyLspCompletion { context, item }) => {
+                if self.active_document_matches_lsp_completion(&context) {
+                    self.emit_plugin_event(PluginEvent::LspCompletionClosed {
+                        context: context.clone(),
+                    });
+                    self.apply_lsp_completion_item(&item);
+                } else {
+                    self.compositor.close_lsp_completion();
+                    self.editor.message = Some("Discarded stale LSP completion".to_string());
+                }
+            }
+            AppAction::Integration(IntegrationAction::ResolveLspCompletion {
+                context,
+                item,
+                accept_after_resolve,
+            }) => {
+                self.emit_plugin_event(PluginEvent::LspCompletionResolveRequested {
+                    context,
+                    item,
+                    accept_after_resolve,
+                });
+            }
+            AppAction::Integration(IntegrationAction::CloseLspCompletion { context }) => {
+                self.compositor.close_lsp_completion();
+                self.emit_plugin_event(PluginEvent::LspCompletionClosed { context });
+            }
+            AppAction::Integration(IntegrationAction::SubmitLspRename { prompt, new_name }) => {
+                self.emit_plugin_event(PluginEvent::LspRenameSubmitted {
+                    prompt: *prompt,
+                    new_name,
+                });
+            }
+            AppAction::Integration(IntegrationAction::SelectLspCodeAction(selection)) => {
+                self.emit_plugin_event(PluginEvent::LspCodeActionSelected(*selection));
+            }
+            AppAction::Integration(IntegrationAction::SelectLspDocumentLink(selection)) => {
+                self.emit_plugin_event(PluginEvent::LspDocumentLinkSelected(*selection));
             }
             AppAction::Integration(IntegrationAction::ShowMessage(message)) => {
                 self.editor.message = Some(message);

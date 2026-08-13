@@ -1,7 +1,10 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::path::Path;
 use std::{collections::HashMap, fs, io, path::PathBuf};
+
+pub const DEFAULT_LSP_TIMEOUT_SECS: u64 = 20;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -37,7 +40,99 @@ pub struct PluginsConfig {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LspConfig {
+    /// Format a file-backed buffer through its first capable language server
+    /// before writing it to disk. Disabled by default so saving never starts
+    /// an external process unless the user opts in.
+    #[serde(alias = "format-on-save")]
+    pub format_on_save: bool,
     pub servers: Vec<LspServerConfig>,
+    /// Optional metadata overrides for statically linked languages. Unknown
+    /// IDs are ignored because grammars cannot be loaded dynamically yet.
+    pub languages: Vec<LspLanguageConfig>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[serde(default)]
+pub struct LspLanguageConfig {
+    /// Stable `LanguageDef.id` (for example `jsx` or `java`).
+    pub id: String,
+    /// Override for the wire `TextDocumentItem.languageId`.
+    #[serde(alias = "language-id")]
+    pub language_id: Option<String>,
+    /// Override the marker list used for per-document root selection.
+    pub roots: Option<Vec<String>>,
+    /// Ordered server IDs. `None` uses declaration order from `servers`;
+    /// an explicit empty list disables LSP for this language.
+    #[serde(alias = "language-servers")]
+    pub language_servers: Option<Vec<LspLanguageServerRef>>,
+}
+
+/// A language-server entry accepts both Gargo's original string form and the
+/// structured Helix form used to delegate features between multiple servers.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum LspLanguageServerRef {
+    Name(String),
+    Features(LspLanguageServerFeatures),
+}
+
+impl LspLanguageServerRef {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Name(name) => name,
+            Self::Features(features) => &features.name,
+        }
+    }
+
+    pub fn only_features(&self) -> Option<&[String]> {
+        match self {
+            Self::Name(_) => None,
+            Self::Features(features) => features.only_features.as_deref(),
+        }
+    }
+
+    pub fn except_features(&self) -> Option<&[String]> {
+        match self {
+            Self::Name(_) => None,
+            Self::Features(features) => features.except_features.as_deref(),
+        }
+    }
+}
+
+impl From<String> for LspLanguageServerRef {
+    fn from(name: String) -> Self {
+        Self::Name(name)
+    }
+}
+
+impl From<&str> for LspLanguageServerRef {
+    fn from(name: &str) -> Self {
+        Self::Name(name.to_string())
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct LspLanguageServerFeatures {
+    pub name: String,
+    /// When non-empty, every feature not named here is disabled. Like Helix,
+    /// an omitted or explicit empty list leaves all features enabled.
+    #[serde(default, alias = "only_features")]
+    pub only_features: Option<Vec<String>>,
+    /// Features named here are disabled. If both lists are present, exclusion
+    /// wins after applying the allow-list, which is deterministic and safe.
+    #[serde(default, alias = "except_features")]
+    pub except_features: Option<Vec<String>>,
+}
+
+/// User-owned `~/.config/gargo/languages.toml` overlay. It deliberately has
+/// no project-local counterpart: accepting command/env overrides from a
+/// repository would execute untrusted code merely by opening that repository.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct LspCatalogOverrides {
+    servers: Vec<LspServerConfig>,
+    languages: Vec<LspLanguageConfig>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -48,6 +143,19 @@ pub struct LspServerConfig {
     pub args: Vec<String>,
     pub languages: Vec<String>,
     pub root: String,
+    /// Options included in the LSP `initialize` request. `config` is accepted
+    /// as a compatibility alias matching Helix's language-server schema.
+    #[serde(alias = "config", alias = "initialization-options")]
+    pub initialization_options: Value,
+    /// Environment variables added to the language-server child process.
+    pub environment: HashMap<String, String>,
+    /// Per-request timeout used by the LSP client.
+    #[serde(alias = "timeout-secs")]
+    pub timeout_secs: u64,
+    /// Marker names that must be present in the resolved server root before the
+    /// server may start.
+    #[serde(alias = "required-root-patterns")]
+    pub required_root_patterns: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Default)]
@@ -332,16 +440,59 @@ impl Default for PluginsConfig {
 impl Default for LspConfig {
     fn default() -> Self {
         Self {
+            format_on_save: false,
             servers: vec![
-                LspServerConfig::default(),
+                LspServerConfig {
+                    id: "marksman".to_string(),
+                    command: "marksman".to_string(),
+                    args: vec!["server".to_string()],
+                    languages: vec!["markdown".to_string()],
+                    root: "project".to_string(),
+                    initialization_options: json!({}),
+                    environment: HashMap::new(),
+                    timeout_secs: DEFAULT_LSP_TIMEOUT_SECS,
+                    required_root_patterns: Vec::new(),
+                },
                 LspServerConfig {
                     id: "rust-analyzer".to_string(),
                     command: "rust-analyzer".to_string(),
                     args: Vec::new(),
                     languages: vec!["rust".to_string()],
                     root: "project".to_string(),
+                    initialization_options: json!({}),
+                    environment: HashMap::new(),
+                    timeout_secs: DEFAULT_LSP_TIMEOUT_SECS,
+                    required_root_patterns: Vec::new(),
+                },
+                LspServerConfig {
+                    id: "typescript-language-server".to_string(),
+                    command: "typescript-language-server".to_string(),
+                    args: vec!["--stdio".to_string()],
+                    languages: vec![
+                        "javascript".to_string(),
+                        "jsx".to_string(),
+                        "typescript".to_string(),
+                        "tsx".to_string(),
+                    ],
+                    root: "project".to_string(),
+                    initialization_options: json!({ "hostInfo": "gargo" }),
+                    environment: HashMap::new(),
+                    timeout_secs: DEFAULT_LSP_TIMEOUT_SECS,
+                    required_root_patterns: Vec::new(),
+                },
+                LspServerConfig {
+                    id: "jdtls".to_string(),
+                    command: "jdtls".to_string(),
+                    args: Vec::new(),
+                    languages: vec!["java".to_string()],
+                    root: "project".to_string(),
+                    initialization_options: json!({}),
+                    environment: HashMap::new(),
+                    timeout_secs: DEFAULT_LSP_TIMEOUT_SECS,
+                    required_root_patterns: Vec::new(),
                 },
             ],
+            languages: Vec::new(),
         }
     }
 }
@@ -349,11 +500,15 @@ impl Default for LspConfig {
 impl Default for LspServerConfig {
     fn default() -> Self {
         Self {
-            id: "marksman".to_string(),
-            command: "marksman".to_string(),
-            args: vec!["server".to_string()],
-            languages: vec!["markdown".to_string()],
+            id: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            languages: Vec::new(),
             root: "project".to_string(),
+            initialization_options: json!({}),
+            environment: HashMap::new(),
+            timeout_secs: DEFAULT_LSP_TIMEOUT_SECS,
+            required_root_patterns: Vec::new(),
         }
     }
 }
@@ -435,8 +590,37 @@ impl Config {
             return Self::default();
         };
         let mut config: Self = load_toml_with_default(&path).unwrap_or_default();
+        let catalog_path = app_config_dir().join("languages.toml");
+        if let Ok(catalog) = load_toml_with_default::<LspCatalogOverrides>(&catalog_path) {
+            merge_lsp_catalog(&mut config.lsp, catalog);
+        }
         config.plugins.enabled = config.plugins.normalized_enabled();
         config
+    }
+}
+
+fn merge_lsp_catalog(target: &mut LspConfig, overlay: LspCatalogOverrides) {
+    for server in overlay.servers {
+        if let Some(index) = target
+            .servers
+            .iter()
+            .position(|existing| existing.id.eq_ignore_ascii_case(&server.id))
+        {
+            target.servers[index] = server;
+        } else {
+            target.servers.push(server);
+        }
+    }
+    for language in overlay.languages {
+        if let Some(index) = target
+            .languages
+            .iter()
+            .position(|existing| existing.id.eq_ignore_ascii_case(&language.id))
+        {
+            target.languages[index] = language;
+        } else {
+            target.languages.push(language);
+        }
     }
 }
 
@@ -476,10 +660,45 @@ mod tests {
         assert_eq!(cfg.git.git_view_diff_prefetch_radius, 1);
         assert_eq!(cfg.performance.file_index.mode, FileIndexMode::Lazy);
         assert_eq!(cfg.performance.lsp.start_mode, LspStartMode::OnDemand);
+        assert!(!cfg.lsp.format_on_save);
+        let typescript = cfg
+            .lsp
+            .servers
+            .iter()
+            .find(|server| server.id == "typescript-language-server")
+            .expect("default TypeScript server");
+        assert_eq!(typescript.command, "typescript-language-server");
+        assert_eq!(typescript.args, ["--stdio"]);
+        assert_eq!(
+            typescript.languages,
+            ["javascript", "jsx", "typescript", "tsx"]
+        );
+        assert_eq!(typescript.initialization_options["hostInfo"], "gargo");
+        assert_eq!(typescript.timeout_secs, DEFAULT_LSP_TIMEOUT_SECS);
+        let java = cfg
+            .lsp
+            .servers
+            .iter()
+            .find(|server| server.id == "jdtls")
+            .expect("default Java server");
+        assert_eq!(java.command, "jdtls");
+        assert_eq!(java.languages, ["java"]);
         assert_eq!(cfg.theme.preset, "ansi_dark");
         assert!(cfg.theme.captures.is_empty());
         assert_eq!(cfg.theme.ui.markdown_link_hover_bg, None);
         assert_eq!(cfg.theme.ui.markdown_link_hover_selected_bg, None);
+    }
+
+    #[test]
+    fn format_on_save_is_an_explicit_opt_in_with_helix_style_alias() {
+        let defaulted: Config = toml::from_str("[lsp]\n").unwrap();
+        assert!(!defaulted.lsp.format_on_save);
+
+        let snake_case: Config = toml::from_str("[lsp]\nformat_on_save = true\n").unwrap();
+        assert!(snake_case.lsp.format_on_save);
+
+        let kebab_case: Config = toml::from_str("[lsp]\nformat-on-save = true\n").unwrap();
+        assert!(kebab_case.lsp.format_on_save);
     }
 
     #[test]
@@ -522,6 +741,10 @@ markdown_link_hover_selected_bg = "grey"
         assert_eq!(cfg.plugins.enabled, vec!["diff_ui"]);
         assert_eq!(cfg.lsp.servers.len(), 1);
         assert_eq!(cfg.lsp.servers[0].command, "/opt/marksman");
+        assert_eq!(cfg.lsp.servers[0].initialization_options, json!({}));
+        assert!(cfg.lsp.servers[0].environment.is_empty());
+        assert_eq!(cfg.lsp.servers[0].timeout_secs, DEFAULT_LSP_TIMEOUT_SECS);
+        assert!(cfg.lsp.servers[0].required_root_patterns.is_empty());
         assert_eq!(cfg.git.gutter_debounce_high_priority_ms, 1);
         assert_eq!(cfg.git.gutter_debounce_normal_ms, 96);
         assert_eq!(cfg.git.git_view_diff_cache_max_entries, 64);
@@ -538,6 +761,168 @@ markdown_link_hover_selected_bg = "grey"
         assert_eq!(
             cfg.theme.ui.markdown_link_hover_selected_bg.as_deref(),
             Some("grey")
+        );
+    }
+
+    #[test]
+    fn lsp_server_extended_options_and_config_alias_parse() {
+        let toml_str = r#"
+[[lsp.servers]]
+id = "typescript-language-server"
+command = "typescript-language-server"
+args = ["--stdio"]
+languages = ["javascript", "jsx", "typescript", "tsx"]
+root = "project"
+config = { hostInfo = "custom-client", nested = { enabled = true } }
+environment = { NODE_OPTIONS = "--max-old-space-size=4096" }
+timeout_secs = 45
+required_root_patterns = ["package.json", "tsconfig.json"]
+"#;
+
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        let server = &cfg.lsp.servers[0];
+        assert_eq!(server.initialization_options["hostInfo"], "custom-client");
+        assert_eq!(server.initialization_options["nested"]["enabled"], true);
+        assert_eq!(
+            server.environment.get("NODE_OPTIONS").map(String::as_str),
+            Some("--max-old-space-size=4096")
+        );
+        assert_eq!(server.timeout_secs, 45);
+        assert_eq!(
+            server.required_root_patterns,
+            ["package.json", "tsconfig.json"]
+        );
+    }
+
+    #[test]
+    fn lsp_language_metadata_override_parses_with_order_and_aliases() {
+        let config: Config = toml::from_str(
+            r#"
+[lsp]
+
+[[lsp.languages]]
+id = "tsx"
+language-id = "custom-typescriptreact"
+roots = ["workspace.json", "tsconfig.json"]
+language-servers = ["eslint", "typescript-language-server"]
+
+[[lsp.languages]]
+id = "java"
+language_servers = []
+"#,
+        )
+        .expect("language override config");
+
+        assert_eq!(config.lsp.languages.len(), 2);
+        let tsx = &config.lsp.languages[0];
+        assert_eq!(tsx.id, "tsx");
+        assert_eq!(tsx.language_id.as_deref(), Some("custom-typescriptreact"));
+        assert_eq!(
+            tsx.roots.as_deref(),
+            Some(["workspace.json".to_string(), "tsconfig.json".to_string()].as_slice())
+        );
+        assert_eq!(
+            tsx.language_servers.as_ref().map(|servers| servers
+                .iter()
+                .map(LspLanguageServerRef::name)
+                .collect::<Vec<_>>()),
+            Some(["eslint", "typescript-language-server"].to_vec())
+        );
+        assert!(
+            config.lsp.languages[1]
+                .language_servers
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+        );
+    }
+
+    #[test]
+    fn lsp_language_servers_accept_helix_feature_filters_and_string_entries() {
+        let config: Config = toml::from_str(
+            r#"
+[[lsp.languages]]
+id = "typescript"
+language-servers = [
+  "typescript-language-server",
+  { name = "eslint", only-features = ["diagnostics", "code-action"] },
+  { name = "prettier", except-features = ["diagnostics", "hover"] },
+  { name = "combined", only_features = ["format", "hover"], except_features = ["hover"] },
+]
+"#,
+        )
+        .expect("mixed language server entries");
+
+        let servers = config.lsp.languages[0]
+            .language_servers
+            .as_ref()
+            .expect("server list");
+        assert!(matches!(
+            &servers[0],
+            LspLanguageServerRef::Name(name) if name == "typescript-language-server"
+        ));
+        assert_eq!(servers[1].name(), "eslint");
+        assert_eq!(
+            servers[1].only_features(),
+            Some(["diagnostics".to_string(), "code-action".to_string()].as_slice())
+        );
+        assert_eq!(servers[1].except_features(), None);
+        assert_eq!(
+            servers[2].except_features(),
+            Some(["diagnostics".to_string(), "hover".to_string()].as_slice())
+        );
+        assert_eq!(
+            servers[3].only_features(),
+            Some(["format".to_string(), "hover".to_string()].as_slice())
+        );
+        assert_eq!(
+            servers[3].except_features(),
+            Some(["hover".to_string()].as_slice())
+        );
+    }
+
+    #[test]
+    fn user_language_catalog_merges_by_id_without_reordering_builtins() {
+        let mut target = LspConfig::default();
+        let typescript_index = target
+            .servers
+            .iter()
+            .position(|server| server.id == "typescript-language-server")
+            .unwrap();
+        let overlay: LspCatalogOverrides = toml::from_str(
+            r#"
+[[servers]]
+id = "typescript-language-server"
+command = "/opt/ts-ls"
+args = ["--stdio"]
+languages = ["javascript", "jsx", "typescript", "tsx"]
+
+[[servers]]
+id = "eslint"
+command = "vscode-eslint-language-server"
+args = ["--stdio"]
+languages = ["javascript", "jsx", "typescript", "tsx"]
+
+[[languages]]
+id = "typescript"
+language-servers = ["eslint", "typescript-language-server"]
+"#,
+        )
+        .expect("catalog overlay");
+
+        merge_lsp_catalog(&mut target, overlay);
+
+        assert_eq!(target.servers[typescript_index].command, "/opt/ts-ls");
+        assert_eq!(target.servers.last().unwrap().id, "eslint");
+        assert_eq!(target.languages.len(), 1);
+        assert_eq!(
+            target.languages[0]
+                .language_servers
+                .as_ref()
+                .map(|servers| servers
+                    .iter()
+                    .map(LspLanguageServerRef::name)
+                    .collect::<Vec<_>>()),
+            Some(["eslint", "typescript-language-server"].to_vec())
         );
     }
 

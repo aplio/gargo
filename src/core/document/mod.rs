@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::command::git::GitLineStatus;
 use crate::core::buffer::{CharClass, EditEvent, char_class};
 use crate::core::history::{EditRecord, History};
+use crate::core::lsp_types::{LspDocumentColor, LspDocumentHighlight, LspInlayHint};
 
 mod cursor;
 mod display;
@@ -83,6 +84,14 @@ pub struct Document {
     /// search runtime to invalidate its cached lowercased copy and to discard
     /// stale results.
     pub version: u64,
+    /// Renderable inlay hints for the current document generation. The app
+    /// clears these on edits and only accepts generation-matched LSP results.
+    pub lsp_inlay_hints: Vec<LspInlayHint>,
+    /// Cursor-scoped occurrences from `textDocument/documentHighlight`.
+    /// Edits invalidate these ranges immediately in [`Self::bump_version`].
+    pub lsp_document_highlights: Vec<LspDocumentHighlight>,
+    /// Non-destructive swatches from `textDocument/documentColor`.
+    pub lsp_document_colors: Vec<LspDocumentColor>,
 }
 
 impl Document {
@@ -122,6 +131,9 @@ impl Document {
             git_gutter: HashMap::new(),
             cached_status_bar_path: "[scratch]".to_string(),
             version: 0,
+            lsp_inlay_hints: Vec::new(),
+            lsp_document_highlights: Vec::new(),
+            lsp_document_colors: Vec::new(),
         }
     }
 
@@ -130,6 +142,8 @@ impl Document {
     #[inline]
     pub(crate) fn bump_version(&mut self) {
         self.version = self.version.wrapping_add(1);
+        self.lsp_document_highlights.clear();
+        self.lsp_document_colors.clear();
     }
 
     /// Length of line content excluding trailing newline

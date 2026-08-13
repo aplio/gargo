@@ -1,9 +1,12 @@
 use crossterm::cursor::SetCursorStyle;
+use crossterm::style::Color;
 use std::path::Path;
 
 use crate::command::in_editor_diff::IN_EDITOR_DIFF_TITLE;
 use crate::core::document::{Document, SelectionCursorDisplay};
-use crate::core::lsp_types::LspSeverity;
+use crate::core::lsp_types::{
+    LspDiagnosticTag, LspDocumentColor, LspDocumentHighlightKind, LspSeverity,
+};
 use crate::core::mode::Mode;
 use crate::syntax::highlight::HighlightSpan;
 use crate::syntax::ui_colors::UiColors;
@@ -182,6 +185,7 @@ impl TextView {
 
         let cursor_line = buf.display_cursor_line();
         let cursor_display_col = buf.display_cursor_display_col();
+        let (cursor_lsp_line, cursor_utf16) = buf.cursor_position_utf16();
         let total_lines = buf.rope.len_lines();
         let gutter_w = reserved_left_gutter_width(
             total_lines,
@@ -191,8 +195,10 @@ impl TextView {
 
         let available = area.width.saturating_sub(gutter_w);
         let layout = VisualLayout::build(buf, available, area.height, ctx.config.wrap);
-        let (row_in_pane, cursor_col) = match layout.locate(cursor_line, cursor_display_col) {
-            Some(found) => found,
+        let (row_in_pane, visual_row, mut cursor_col) = match layout
+            .locate(cursor_line, cursor_display_col)
+        {
+            Some((row_in_pane, cursor_col)) => (row_in_pane, &layout.rows[row_in_pane], cursor_col),
             None => {
                 // Cursor past the last rendered column of its line (e.g. one
                 // past a line that exactly fills the pane): clamp onto the last
@@ -201,9 +207,28 @@ impl TextView {
                 let col = cursor_display_col
                     .saturating_sub(row.start_col)
                     .min(available.saturating_sub(1));
-                (row_in_pane, col)
+                (row_in_pane, row, col)
             }
         };
+        cursor_col += buf
+            .lsp_inlay_hints
+            .iter()
+            .filter(|hint| {
+                hint.position.line == cursor_lsp_line as usize
+                    && hint.position.character_utf16 < cursor_utf16 as usize
+                    && lsp_position_display_col(buf, cursor_line, hint.position.character_utf16)
+                        .is_some_and(|column| {
+                            column >= visual_row.start_col
+                                && column < visual_row.start_col + layout.text_width
+                        })
+            })
+            .map(|hint| {
+                display_width(&hint.label)
+                    + usize::from(hint.padding_left)
+                    + usize::from(hint.padding_right)
+            })
+            .sum::<usize>();
+        cursor_col = cursor_col.min(available.saturating_sub(1));
         let screen_row = area.y + row_in_pane;
         if screen_row >= area.y + area.height {
             return None;
@@ -249,12 +274,10 @@ impl TextView {
             ..CellStyle::default()
         };
         let default_style = CellStyle::default();
-        let is_active_buffer = buf.id == ctx.editor.active_buffer().id;
-        let diagnostic_lines = if is_active_buffer {
-            ctx.editor.active_diagnostic_severity_by_line()
-        } else {
-            None
-        };
+        let diagnostic_lines = buf
+            .file_path
+            .as_deref()
+            .and_then(|path| ctx.editor.lsp_diagnostic_severity_by_line_for_path(path));
 
         for row in 0..view_height {
             let screen_y = area_y + row;
@@ -286,15 +309,52 @@ impl TextView {
                         let symbol = status.gutter_symbol().to_string();
                         let symbol_style = git_gutter_style(status, ctx.theme);
                         surface.put_str(git_lane_x, screen_y, &symbol, &symbol_style);
+                    } else if let Some(severity) = diagnostic_severity {
+                        let mut style = CellStyle::default();
+                        apply_diagnostic_style(&mut style, severity, &ctx.theme.ui);
+                        surface.put_str(
+                            git_lane_x,
+                            screen_y,
+                            diagnostic_gutter_symbol(severity),
+                            &style,
+                        );
                     } else {
                         surface.put_str(git_lane_x, screen_y, " ", &default_style);
                     }
-                } else if let Some(status) = buf.git_gutter.get(&line_idx) {
-                    surface.put_str(area_x, screen_y, " ", &default_style);
-                    let cell = surface.get_mut(area_x, screen_y);
-                    cell.style.bg = Some(status.gutter_bg(&ctx.theme.ui));
                 } else {
-                    surface.put_str(area_x, screen_y, " ", &default_style);
+                    match (buf.git_gutter.get(&line_idx), diagnostic_severity) {
+                        (Some(status), Some(severity)) => {
+                            let mut style = CellStyle {
+                                bg: Some(status.gutter_bg(&ctx.theme.ui)),
+                                ..CellStyle::default()
+                            };
+                            apply_diagnostic_style(&mut style, severity, &ctx.theme.ui);
+                            surface.put_str(
+                                area_x,
+                                screen_y,
+                                diagnostic_gutter_symbol(severity),
+                                &style,
+                            );
+                        }
+                        (Some(status), None) => {
+                            surface.put_str(area_x, screen_y, " ", &default_style);
+                            surface.get_mut(area_x, screen_y).style.bg =
+                                Some(status.gutter_bg(&ctx.theme.ui));
+                        }
+                        (None, Some(severity)) => {
+                            let mut style = CellStyle::default();
+                            apply_diagnostic_style(&mut style, severity, &ctx.theme.ui);
+                            surface.put_str(
+                                area_x,
+                                screen_y,
+                                diagnostic_gutter_symbol(severity),
+                                &style,
+                            );
+                        }
+                        (None, None) => {
+                            surface.put_str(area_x, screen_y, " ", &default_style);
+                        }
+                    }
                 }
 
                 let visible_display = &display[visual_row.start_byte..visual_row.end_byte];
@@ -479,6 +539,106 @@ impl TextView {
             }
         }
 
+        // Paint the complete diagnostic ranges after syntax/search rendering
+        // so multi-line and non-BMP ranges remain visible without losing the
+        // underlying token text. Terminals have no portable undercurl, so an
+        // underline is paired with the severity-coloured gutter.
+        if let Some(path) = buf.file_path.as_deref()
+            && let Some((_, diagnostics)) = ctx.editor.lsp_diagnostics_for_path(path)
+        {
+            for diagnostic in diagnostics {
+                let range = diagnostic.range;
+                let last_line =
+                    if range.end.line > range.start.line && range.end.character_utf16 == 0 {
+                        range.end.line.saturating_sub(1)
+                    } else {
+                        range.end.line
+                    };
+                let paint_start_line = range.start.line.max(start_line);
+                let paint_end_line = last_line.min(end_line.saturating_sub(1));
+                if paint_start_line > paint_end_line {
+                    continue;
+                }
+                for line_idx in paint_start_line..=paint_end_line {
+                    if line_idx >= buf.rope.len_lines() {
+                        continue;
+                    }
+                    let line_string = buf.rope.line(line_idx).to_string();
+                    let line_content = line_string.trim_end_matches('\n');
+                    let line_chars = line_content.chars().count();
+                    let start_char = if line_idx == range.start.line {
+                        buf.utf16_to_char_col(line_idx, range.start.character_utf16)
+                    } else {
+                        0
+                    }
+                    .min(line_chars);
+                    let mut end_char = if line_idx == range.end.line {
+                        buf.utf16_to_char_col(line_idx, range.end.character_utf16)
+                    } else {
+                        line_chars
+                    }
+                    .min(line_chars);
+                    if range.start == range.end && start_char == end_char {
+                        end_char = (start_char + 1).min(line_chars);
+                    }
+                    if start_char >= end_char {
+                        continue;
+                    }
+
+                    let display_col = |char_offset: usize| {
+                        let byte = line_content
+                            .char_indices()
+                            .nth(char_offset)
+                            .map(|(byte, _)| byte)
+                            .unwrap_or(line_content.len());
+                        display_width(&line_content[..byte])
+                    };
+                    let start_col = display_col(start_char);
+                    let end_col = display_col(end_char);
+                    for (row_in_pane, visual_row) in layout.rows_for_line(line_idx) {
+                        let view_start = visual_row.start_col;
+                        let view_end = view_start + layout.text_width;
+                        for column in start_col.max(view_start)..end_col.min(view_end) {
+                            let cell = surface.get_mut(
+                                area_x + gutter_w + column.saturating_sub(view_start),
+                                area_y + row_in_pane,
+                            );
+                            cell.style.underlined = true;
+                            if diagnostic.tags.contains(&LspDiagnosticTag::Unnecessary) {
+                                cell.style.dim = true;
+                            }
+                            if diagnostic.tags.contains(&LspDiagnosticTag::Deprecated) {
+                                cell.style.crossed_out = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Color information is passive editor decoration. Paint before
+        // cursor-scoped document highlights and selections so interaction
+        // state stays visually dominant.
+        for color in &buf.lsp_document_colors {
+            paint_document_color_range(surface, buf, area, gutter_w, &layout, *color);
+        }
+
+        // Document highlights are cursor-scoped and already generation-gated
+        // before reaching the document. Paint them after syntax/diagnostics so
+        // read and write occurrences remain distinguishable.
+        for highlight in &buf.lsp_document_highlights {
+            paint_document_highlight_range(
+                surface,
+                buf,
+                area,
+                gutter_w,
+                &layout,
+                highlight.range,
+                highlight.kind,
+                &ctx.theme.ui,
+            );
+        }
+
         for (sel_start, sel_end) in buf.merged_selection_ranges() {
             for line_idx in start_line..end_line {
                 if line_idx >= total_lines {
@@ -536,6 +696,8 @@ impl TextView {
             }
         }
 
+        render_inlay_hints(surface, buf, area, gutter_w, &layout, &ctx.theme.ui);
+
         // Secondary cursors overlay pass
         if buf.cursors.len() > 1 {
             let rope_len = buf.rope.len_chars();
@@ -585,6 +747,229 @@ impl TextView {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_document_color_range(
+    surface: &mut Surface,
+    buf: &Document,
+    area: PaneRect,
+    gutter_width: usize,
+    layout: &VisualLayout,
+    color: LspDocumentColor,
+) {
+    paint_lsp_range(
+        surface,
+        buf,
+        area,
+        gutter_width,
+        layout,
+        color.range,
+        |cell| {
+            cell.style.bg = Some(Color::Rgb {
+                r: color.red,
+                g: color.green,
+                b: color.blue,
+            });
+            cell.style.underlined = true;
+            cell.style.dim = color.alpha < 128;
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_lsp_range(
+    surface: &mut Surface,
+    buf: &Document,
+    area: PaneRect,
+    gutter_width: usize,
+    layout: &VisualLayout,
+    range: crate::core::lsp_types::LspRange,
+    mut paint: impl FnMut(&mut crate::ui::framework::cell::Cell),
+) {
+    let Some(start_line) = layout.first_line() else {
+        return;
+    };
+    let end_line = layout.last_line().map_or(start_line, |line| line + 1);
+    let last_line = if range.end.line > range.start.line && range.end.character_utf16 == 0 {
+        range.end.line.saturating_sub(1)
+    } else {
+        range.end.line
+    };
+    let first_visible_line = range.start.line.max(start_line);
+    let last_visible_line = last_line.min(end_line.saturating_sub(1));
+    if first_visible_line > last_visible_line {
+        return;
+    }
+    for line_index in first_visible_line..=last_visible_line {
+        if line_index >= buf.rope.len_lines() {
+            continue;
+        }
+        let line = buf.rope.line(line_index).to_string();
+        let content = line.trim_end_matches(['\r', '\n']);
+        let char_count = content.chars().count();
+        let start_char = if line_index == range.start.line {
+            buf.utf16_to_char_col(line_index, range.start.character_utf16)
+        } else {
+            0
+        }
+        .min(char_count);
+        let end_char = if line_index == range.end.line {
+            buf.utf16_to_char_col(line_index, range.end.character_utf16)
+        } else {
+            char_count
+        }
+        .min(char_count);
+        if start_char >= end_char {
+            continue;
+        }
+        let display_column = |char_offset: usize| {
+            let byte = content
+                .char_indices()
+                .nth(char_offset)
+                .map(|(byte, _)| byte)
+                .unwrap_or(content.len());
+            display_width(&content[..byte])
+        };
+        let start_column = display_column(start_char);
+        let end_column = display_column(end_char);
+        for (row_in_pane, visual_row) in layout.rows_for_line(line_index) {
+            let view_start = visual_row.start_col;
+            let view_end = view_start + layout.text_width;
+            for column in start_column.max(view_start)..end_column.min(view_end) {
+                paint(surface.get_mut(
+                    area.x + gutter_width + column.saturating_sub(view_start),
+                    area.y + row_in_pane,
+                ));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_document_highlight_range(
+    surface: &mut Surface,
+    buf: &Document,
+    area: PaneRect,
+    gutter_width: usize,
+    layout: &VisualLayout,
+    range: crate::core::lsp_types::LspRange,
+    kind: LspDocumentHighlightKind,
+    ui: &UiColors,
+) {
+    paint_lsp_range(surface, buf, area, gutter_width, layout, range, |cell| {
+        cell.style.underlined = true;
+        match kind {
+            LspDocumentHighlightKind::Text => {}
+            LspDocumentHighlightKind::Read => cell.style.bg = Some(ui.selected_bg),
+            LspDocumentHighlightKind::Write => {
+                cell.style.bg = Some(ui.diff_del_bg);
+                cell.style.bold = true;
+            }
+        }
+    });
+}
+
+fn render_inlay_hints(
+    surface: &mut Surface,
+    buf: &Document,
+    area: PaneRect,
+    gutter_width: usize,
+    layout: &VisualLayout,
+    ui: &UiColors,
+) {
+    if buf.lsp_inlay_hints.is_empty() {
+        return;
+    }
+    let available = area.width.saturating_sub(gutter_width);
+    if available == 0 {
+        return;
+    }
+    let style = CellStyle {
+        fg: Some(ui.faint),
+        italic: true,
+        dim: true,
+        ..CellStyle::default()
+    };
+    let Some(start_line) = layout.first_line() else {
+        return;
+    };
+    let end_line = layout.last_line().map_or(start_line, |line| line + 1);
+    let mut inserted_width_by_row = vec![0usize; layout.rows.len()];
+    for line_index in start_line..end_line {
+        let line = buf.rope.line(line_index).to_string();
+        let display = line.trim_end_matches(['\r', '\n']);
+        for hint in buf
+            .lsp_inlay_hints
+            .iter()
+            .filter(|hint| hint.position.line == line_index)
+        {
+            let mut utf16 = 0usize;
+            let mut byte = display.len();
+            for (index, character) in display.char_indices() {
+                if utf16 >= hint.position.character_utf16 {
+                    byte = index;
+                    break;
+                }
+                let next = utf16 + character.len_utf16();
+                if next > hint.position.character_utf16 {
+                    byte = index;
+                    break;
+                }
+                utf16 = next;
+            }
+            let display_col = display_width(&display[..byte]);
+            let Some((row_in_pane, raw_insertion_col)) = layout.locate(line_index, display_col)
+            else {
+                continue;
+            };
+            let insertion_col = raw_insertion_col + inserted_width_by_row[row_in_pane];
+            if insertion_col >= available {
+                continue;
+            }
+            let label = format!(
+                "{}{}{}",
+                if hint.padding_left { " " } else { "" },
+                hint.label,
+                if hint.padding_right { " " } else { "" },
+            );
+            let (visible_label, hint_width) = truncate_to_width(&label, available - insertion_col);
+            if hint_width == 0 {
+                continue;
+            }
+            let content_x = area.x + gutter_width;
+            let screen_y = area.y + row_in_pane;
+            for destination in (insertion_col + hint_width..available).rev() {
+                let source = surface
+                    .get(content_x + destination - hint_width, screen_y)
+                    .clone();
+                *surface.get_mut(content_x + destination, screen_y) = source;
+            }
+            surface.put_str(content_x + insertion_col, screen_y, visible_label, &style);
+            inserted_width_by_row[row_in_pane] += hint_width;
+        }
+    }
+}
+
+fn lsp_position_display_col(
+    buf: &Document,
+    line_index: usize,
+    character_utf16: usize,
+) -> Option<usize> {
+    if line_index >= buf.rope.len_lines() {
+        return None;
+    }
+    let line = buf.rope.line(line_index).to_string();
+    let content = line.trim_end_matches(['\r', '\n']);
+    let char_offset = buf
+        .utf16_to_char_col(line_index, character_utf16)
+        .min(content.chars().count());
+    let byte = content
+        .char_indices()
+        .nth(char_offset)
+        .map(|(byte, _)| byte)
+        .unwrap_or(content.len());
+    Some(display_width(&content[..byte]))
 }
 
 impl Component for TextView {
@@ -894,15 +1279,27 @@ fn apply_diagnostic_style(style: &mut CellStyle, severity: LspSeverity, ui: &UiC
     });
 }
 
+fn diagnostic_gutter_symbol(severity: LspSeverity) -> &'static str {
+    match severity {
+        LspSeverity::Error => "E",
+        LspSeverity::Warning => "W",
+        LspSeverity::Info => "I",
+        LspSeverity::Hint => "H",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
     use crate::core::editor::Editor;
+    use crate::core::lsp_types::{
+        LspDiagnostic, LspDocumentHighlight, LspDocumentHighlightKind, LspPosition, LspRange,
+    };
     use crate::input::chord::KeyState;
     use crate::syntax::theme::Theme;
-    use crossterm::style::Color;
-    use std::path::Path;
+    use std::{fs, path::Path};
+    use tempfile::tempdir;
 
     fn row_text(surface: &Surface, row: usize) -> String {
         (0..surface.width)
@@ -1005,6 +1402,206 @@ diff --git a/a.txt b/a.txt\n\
 
         let plus_x = find_char_in_row(&surface, 0, '+');
         assert_eq!(surface.get(plus_x, 0).style.fg, None);
+    }
+
+    #[test]
+    fn diagnostic_range_underlines_utf16_text_and_marks_gutter() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("main.ts");
+        fs::write(&path, "a😀bc\n").unwrap();
+        let mut editor = Editor::open(&path.to_string_lossy());
+        editor.set_lsp_diagnostics_for_path(
+            &path,
+            Some(0),
+            vec![LspDiagnostic {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character_utf16: 3,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character_utf16: 5,
+                    },
+                },
+                message: "bad name".to_string(),
+                severity: LspSeverity::Error,
+                code: None,
+                code_description_href: None,
+                source: None,
+                tags: vec![LspDiagnosticTag::Deprecated],
+                related_information: Vec::new(),
+                data: None,
+                server_id: None,
+            }],
+        );
+        let config = Config {
+            show_line_number: false,
+            ..Config::default()
+        };
+        assert_eq!(
+            editor
+                .active_diagnostic_severity_by_line()
+                .and_then(|lines| lines.get(&0)),
+            Some(&LspSeverity::Error)
+        );
+        let surface = render_editor_surface(&editor, &config, 20, 4);
+
+        assert_eq!(surface.get(0, 0).style.fg, Some(Theme::dark().ui.error));
+        for character in ['b', 'c'] {
+            let x = find_char_in_row(&surface, 0, character);
+            assert!(surface.get(x, 0).style.underlined);
+            assert!(surface.get(x, 0).style.crossed_out);
+        }
+    }
+
+    #[test]
+    fn document_highlights_render_utf16_read_and_write_ranges() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("main.ts");
+        fs::write(&path, "a😀bc\n").unwrap();
+        let mut editor = Editor::open(&path.to_string_lossy());
+        editor.active_buffer_mut().lsp_document_highlights = vec![
+            LspDocumentHighlight {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character_utf16: 3,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character_utf16: 4,
+                    },
+                },
+                kind: LspDocumentHighlightKind::Read,
+            },
+            LspDocumentHighlight {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character_utf16: 4,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character_utf16: 5,
+                    },
+                },
+                kind: LspDocumentHighlightKind::Write,
+            },
+        ];
+        let config = Config {
+            show_line_number: false,
+            ..Config::default()
+        };
+
+        let surface = render_editor_surface(&editor, &config, 20, 4);
+        let read = surface.get(find_char_in_row(&surface, 0, 'b'), 0);
+        assert!(read.style.underlined);
+        assert_eq!(read.style.bg, Some(Theme::dark().ui.selected_bg));
+        let write = surface.get(find_char_in_row(&surface, 0, 'c'), 0);
+        assert!(write.style.underlined);
+        assert!(write.style.bold);
+        assert_eq!(write.style.bg, Some(Theme::dark().ui.diff_del_bg));
+    }
+
+    #[test]
+    fn wrapped_rows_preserve_lsp_diagnostics_colors_highlights_and_inlay_hints() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("main.ts");
+        fs::write(&path, "0123456789abcdefghijklmnopqrst\n").unwrap();
+        let mut editor = Editor::open(&path.to_string_lossy());
+        editor.set_lsp_diagnostics_for_path(
+            &path,
+            Some(0),
+            vec![LspDiagnostic {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character_utf16: 9,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character_utf16: 13,
+                    },
+                },
+                message: "wrapped diagnostic".to_string(),
+                severity: LspSeverity::Warning,
+                code: None,
+                code_description_href: None,
+                source: None,
+                tags: Vec::new(),
+                related_information: Vec::new(),
+                data: None,
+                server_id: None,
+            }],
+        );
+        editor.active_buffer_mut().lsp_document_colors = vec![LspDocumentColor {
+            range: LspRange {
+                start: LspPosition {
+                    line: 0,
+                    character_utf16: 13,
+                },
+                end: LspPosition {
+                    line: 0,
+                    character_utf16: 15,
+                },
+            },
+            red: 12,
+            green: 34,
+            blue: 56,
+            alpha: 255,
+        }];
+        editor.active_buffer_mut().lsp_document_highlights = vec![LspDocumentHighlight {
+            range: LspRange {
+                start: LspPosition {
+                    line: 0,
+                    character_utf16: 15,
+                },
+                end: LspPosition {
+                    line: 0,
+                    character_utf16: 17,
+                },
+            },
+            kind: LspDocumentHighlightKind::Read,
+        }];
+        editor.active_buffer_mut().lsp_inlay_hints = vec![crate::core::lsp_types::LspInlayHint {
+            position: LspPosition {
+                line: 0,
+                character_utf16: 17,
+            },
+            label: ": T".to_string(),
+            kind: Some(1),
+            tooltip: None,
+            padding_left: false,
+            padding_right: true,
+        }];
+
+        let config = Config {
+            show_line_number: false,
+            wrap: true,
+            ..Config::default()
+        };
+        // Width 12 leaves 11 text cells after the persistent gutter, so the
+        // diagnostic crosses from row 0 into row 1.
+        let surface = render_editor_surface(&editor, &config, 12, 5);
+        assert!(surface.get(10, 0).style.underlined);
+        assert!(surface.get(11, 0).style.underlined);
+        assert!(surface.get(1, 1).style.underlined);
+        assert!(surface.get(2, 1).style.underlined);
+        assert_eq!(
+            surface.get(3, 1).style.bg,
+            Some(Color::Rgb {
+                r: 12,
+                g: 34,
+                b: 56,
+            })
+        );
+        assert_eq!(
+            surface.get(5, 1).style.bg,
+            Some(Theme::dark().ui.selected_bg)
+        );
+        assert_eq!(surface.get(7, 1).symbol, ":");
+        assert_eq!(surface.get(7, 1).style.fg, Some(Theme::dark().ui.faint));
     }
 
     #[test]
@@ -1608,5 +2205,36 @@ diff --git a/a.txt b/a.txt\n\
             surface.get(2, 0).style.fg,
             theme.style_for_capture("string").and_then(|style| style.fg)
         );
+    }
+
+    #[test]
+    fn inlay_hint_is_inserted_without_mutating_document_text() {
+        let mut editor = Editor::new();
+        editor
+            .active_buffer_mut()
+            .insert_text("let value = answer;\n");
+        editor.active_buffer_mut().lsp_inlay_hints = vec![crate::core::lsp_types::LspInlayHint {
+            position: crate::core::lsp_types::LspPosition {
+                line: 0,
+                character_utf16: 9,
+            },
+            label: ": i32".to_string(),
+            kind: Some(1),
+            tooltip: None,
+            padding_left: false,
+            padding_right: true,
+        }];
+
+        let surface = render_editor_surface(&editor, &Config::default(), 40, 4);
+        let rendered = row_text(&surface, 0);
+        assert!(rendered.contains("let value: i32  = answer;"));
+        assert_eq!(
+            editor.active_buffer().rope.to_string(),
+            "let value = answer;\n"
+        );
+
+        let colon = find_char_in_row(&surface, 0, ':');
+        assert!(surface.get(colon, 0).style.dim);
+        assert!(surface.get(colon, 0).style.italic);
     }
 }

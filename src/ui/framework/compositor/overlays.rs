@@ -1,8 +1,21 @@
 use super::*;
 
 impl Compositor {
-    pub fn push_palette(&mut self, palette: Palette) {
+    pub fn push_palette(
+        &mut self,
+        palette: Palette,
+    ) -> Option<crate::core::lsp_types::LspCompletionContext> {
+        // Palettes (including the tree-sitter symbol picker) are modal. Do not
+        // let a cursor-anchored completion from Insert mode reappear after the
+        // palette closes.
+        let dismissed_completion = self
+            .lsp_completion
+            .take()
+            .map(|completion| completion.context().clone());
+        self.lsp_documentation = None;
+        self.markdown_link_hover = None;
         self.palette = Some(palette);
+        dismissed_completion
     }
 
     pub fn palette_mut(&mut self) -> Option<&mut Palette> {
@@ -28,6 +41,117 @@ impl Compositor {
         }
     }
 
+    pub fn set_lsp_completion_items(
+        &mut self,
+        context: crate::core::lsp_types::LspCompletionContext,
+        items: Vec<crate::core::lsp_types::LspCompletionItem>,
+    ) {
+        // Async results may arrive after a modal palette opens. Do not retain
+        // them behind the palette and reveal a cursor-stale popup on close.
+        if self.palette.is_some() || items.is_empty() {
+            self.lsp_completion = None;
+            return;
+        }
+        // These are both cursor-anchored completion surfaces. Showing only the
+        // most recently requested one keeps their rows from obscuring each other.
+        self.markdown_link_hover = None;
+        self.lsp_documentation = None;
+        if let Some(completion) = self.lsp_completion.as_mut() {
+            completion.set_items(context, items);
+            if completion.is_empty() {
+                self.lsp_completion = None;
+            }
+        } else {
+            self.lsp_completion = Some(LspCompletionPopup::new(context, items));
+        }
+    }
+
+    pub fn close_lsp_completion(&mut self) {
+        self.lsp_completion = None;
+    }
+
+    pub fn selected_lsp_completion_resolve_request(
+        &self,
+    ) -> Option<(
+        crate::core::lsp_types::LspCompletionContext,
+        Box<crate::core::lsp_types::LspCompletionItem>,
+    )> {
+        self.lsp_completion
+            .as_ref()
+            .and_then(LspCompletionPopup::selected_resolve_request)
+    }
+
+    pub fn show_lsp_rename(&mut self, prompt: crate::core::lsp_types::LspRenamePrompt) {
+        self.lsp_completion = None;
+        self.lsp_documentation = None;
+        self.lsp_rename = Some(LspRenamePopup::new(prompt));
+    }
+
+    pub fn show_lsp_code_actions(
+        &mut self,
+        actions: Vec<crate::core::lsp_types::LspCodeActionSelection>,
+    ) {
+        self.lsp_completion = None;
+        self.lsp_documentation = None;
+        self.lsp_code_actions = LspCodeActionPopup::new(actions);
+    }
+
+    pub fn show_lsp_document_links(
+        &mut self,
+        links: Vec<crate::core::lsp_types::LspDocumentLinkSelection>,
+    ) {
+        self.lsp_completion = None;
+        self.lsp_documentation = None;
+        self.lsp_document_links = LspDocumentLinkPopup::new(links);
+    }
+
+    pub fn is_lsp_completion_active(&self) -> bool {
+        self.lsp_completion.is_some()
+    }
+
+    pub fn show_lsp_hover(&mut self, contents: String) {
+        self.lsp_completion = None;
+        self.markdown_link_hover = None;
+        self.lsp_documentation = Some(LspDocumentationPopup::hover(contents));
+    }
+
+    pub fn show_lsp_signature_help(
+        &mut self,
+        signature_help: crate::core::lsp_types::LspSignatureHelp,
+    ) {
+        self.lsp_completion = None;
+        self.markdown_link_hover = None;
+        self.lsp_documentation = LspDocumentationPopup::signature(signature_help);
+    }
+
+    pub fn close_lsp_documentation(&mut self) {
+        self.lsp_documentation = None;
+    }
+
+    pub fn close_lsp_hover(&mut self) {
+        if self
+            .lsp_documentation
+            .as_ref()
+            .is_some_and(LspDocumentationPopup::is_hover)
+        {
+            self.lsp_documentation = None;
+        }
+    }
+
+    pub fn close_lsp_signature_help(&mut self) {
+        if self
+            .lsp_documentation
+            .as_ref()
+            .is_some_and(LspDocumentationPopup::is_signature)
+        {
+            self.lsp_documentation = None;
+        }
+    }
+
+    pub fn is_lsp_documentation_active(&self) -> bool {
+        self.lsp_documentation.is_some()
+    }
+
     pub fn close_markdown_link_hover(&mut self) {
         self.markdown_link_hover = None;
     }
@@ -45,6 +169,8 @@ impl Compositor {
             && self.find_replace_popup.is_none()
             && self.search_bar.is_none()
             && self.explorer.is_none()
+            && self.lsp_completion.is_none()
+            && self.lsp_documentation.is_none()
     }
 
     pub fn open_git_view(&mut self, view: GitView) {

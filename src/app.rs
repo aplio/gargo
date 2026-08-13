@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
@@ -32,8 +32,9 @@ use crate::command::recent_projects::RecentProjectsStore;
 use crate::command::registry::{CommandContext, CommandEffect, CommandRegistry, copy_to_clipboard};
 use crate::command::update_check_runtime::{UpdateCheckRuntimeEvent, UpdateCheckRuntimeHandle};
 use crate::config::{Config, FileIndexMode, app_data_dir};
-use crate::core::document::Selection;
+use crate::core::document::{Document, Selection};
 use crate::core::editor::{Editor, JumpLocation};
+use crate::core::lsp_types::{LspCompletionContext, LspCompletionItem, LspRange};
 use crate::core::markdown_link::link_edit_context_at_cursor;
 use crate::core::mode;
 use crate::input::action::{
@@ -44,7 +45,10 @@ use crate::input::chord::KeyState;
 use crate::log::debug_log;
 use crate::plugin::host::PluginHost;
 use crate::plugin::registry::build_plugin_host;
-use crate::plugin::types::{LspPickerLocation, PluginContext, PluginEvent, PluginOutput};
+use crate::plugin::types::{
+    LspDiagnosticPickerEntry, LspPickerLocation, LspSymbolPickerEntry, PluginContext, PluginEvent,
+    PluginOutput,
+};
 use crate::project::FileFilter;
 use crate::syntax::symbol::{extract_definition_sections, extract_symbols};
 use crate::syntax::theme::Theme;
@@ -83,6 +87,64 @@ mod symbol_nav;
 const DIRTY_CLOSE_WARNING: &str = "buffer is dirty. ctrl c to force close.";
 const CLOSE_ABORTED_MESSAGE: &str = "Close aborted";
 const UPDATE_CHECK_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpandedLspSnippet {
+    text: String,
+    cursor_char_offset: usize,
+    tabstops: Vec<LspSnippetTabstop>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LspSnippetTabstop {
+    index: u32,
+    ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LspSnippetSession {
+    document_id: usize,
+    document_path: Option<PathBuf>,
+    expected_version: u64,
+    tabstops: Vec<LspSnippetTabstop>,
+    active: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LspSnippetEditPlan {
+    start: usize,
+    end: usize,
+    inserted: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingLspSave {
+    document_id: usize,
+    path: PathBuf,
+    context: crate::core::lsp_types::LspRequestContext,
+}
+
+#[derive(Debug)]
+struct PreparedLspCompletionEdit {
+    start: usize,
+    end: usize,
+    new_text: String,
+    primary: bool,
+}
+
+#[derive(Debug)]
+struct PreparedLspDocumentEdits {
+    path: PathBuf,
+    document_id: Option<usize>,
+    edits: Vec<PreparedLspTextEdit>,
+}
+
+#[derive(Debug)]
+struct PreparedLspTextEdit {
+    start: usize,
+    end: usize,
+    new_text: String,
+}
 
 struct ClosedBufferInfo {
     doc_id: usize,
@@ -234,6 +296,14 @@ pub struct App {
     /// wrapped rows break.
     last_text_width: usize,
     expand_chain: Option<expand::ExpandChain>,
+    /// Active completion snippet placeholders in absolute character offsets.
+    /// The session is intentionally app-local: LSP response routing remains
+    /// independent from subsequent editor mutations.
+    lsp_snippet_session: Option<LspSnippetSession>,
+    /// A user save intercepted while document formatting is in flight.
+    /// Only one can exist because switching buffers invalidates the request.
+    pending_lsp_save: Option<PendingLspSave>,
+    next_lsp_save_request_token: u64,
     /// Anchor char position for an in-progress mouse drag selection. Set when
     /// the left button goes down inside a buffer pane; consumed by
     /// `Action::BufferDrag` events until the button is released.
@@ -345,6 +415,9 @@ impl App {
             last_term_rows: 40,
             last_text_width: 0,
             expand_chain: None,
+            lsp_snippet_session: None,
+            pending_lsp_save: None,
+            next_lsp_save_request_token: 1,
             drag_anchor: None,
             drag_autoscroll: None,
             git_push_tx,
@@ -1817,7 +1890,95 @@ impl App {
         }
 
         let palette = Palette::new_reference_picker(caller_label, entries);
-        self.compositor.push_palette(palette);
+        self.push_palette(palette);
+    }
+
+    /// Open a modal palette and explicitly dismiss any completion request at
+    /// the current cursor. The compositor owns the popup, while the LSP plugin
+    /// owns async request/cache state; both layers must be notified so a
+    /// response that arrives after the palette closes cannot resurrect it.
+    fn push_palette(&mut self, palette: Palette) {
+        let active_context = {
+            let document = self.editor.active_buffer();
+            document.file_path.as_deref().and_then(|path| {
+                let uri = crate::command::lsp::path_to_file_uri(path)?;
+                let (line, character_utf16) = document.cursor_position_utf16();
+                Some(LspCompletionContext {
+                    uri,
+                    generation: document.version,
+                    line,
+                    character_utf16,
+                })
+            })
+        };
+        let dismissed_context = self.compositor.push_palette(palette).or(active_context);
+        if let Some(context) = dismissed_context {
+            self.emit_plugin_event(PluginEvent::LspCompletionClosed { context });
+        }
+    }
+
+    fn open_lsp_symbol_picker(&mut self, caller_label: String, symbols: Vec<LspSymbolPickerEntry>) {
+        let entries = symbols
+            .into_iter()
+            .map(|symbol| {
+                let (preview_lines, target_preview_line, target_char_col) = self
+                    .reference_preview_lines_for_location(
+                        &symbol.path,
+                        symbol.line,
+                        symbol.character_utf16,
+                    );
+                let location =
+                    self.lsp_location_label_base(&symbol.path, symbol.line, target_char_col);
+                ReferencePickerEntry {
+                    label: format!("{}  {}", symbol.label, location),
+                    path: symbol.path.clone(),
+                    line: symbol.line,
+                    character_utf16: symbol.character_utf16,
+                    preview_lines,
+                    source_path: Some(symbol.path.to_string_lossy().to_string()),
+                    target_preview_line,
+                    target_char_col,
+                }
+            })
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            self.editor.message = Some("No symbols found".to_string());
+        } else {
+            self.push_palette(Palette::new_reference_picker(caller_label, entries));
+        }
+    }
+
+    fn open_lsp_diagnostics_picker(
+        &mut self,
+        caller_label: String,
+        diagnostics: Vec<LspDiagnosticPickerEntry>,
+    ) {
+        let entries = diagnostics
+            .into_iter()
+            .map(|diagnostic| {
+                let (mut preview_lines, target_preview_line, target_char_col) = self
+                    .reference_preview_lines_for_location(
+                        &diagnostic.path,
+                        diagnostic.line,
+                        diagnostic.character_utf16,
+                    );
+                if !diagnostic.detail_lines.is_empty() {
+                    preview_lines.push(String::new());
+                    preview_lines.extend(diagnostic.detail_lines);
+                }
+                ReferencePickerEntry {
+                    label: diagnostic.label,
+                    path: diagnostic.path.clone(),
+                    line: diagnostic.line,
+                    character_utf16: diagnostic.character_utf16,
+                    preview_lines,
+                    source_path: Some(diagnostic.path.to_string_lossy().to_string()),
+                    target_preview_line,
+                    target_char_col,
+                }
+            })
+            .collect();
+        self.push_palette(Palette::new_reference_picker(caller_label, entries));
     }
 
     fn refresh_markdown_link_hover(&mut self) {
@@ -1887,6 +2048,565 @@ impl App {
         self.queue_active_doc_git_refresh(false);
     }
 
+    fn apply_lsp_completion_item(&mut self, item: &LspCompletionItem) {
+        self.cancel_lsp_snippet_session();
+        self.compositor.close_lsp_completion();
+        self.flush_insert_transaction_if_active();
+
+        let (primary_range, primary_source) = {
+            let document = self.editor.active_buffer();
+            if let Some(text_edit) = &item.text_edit {
+                let range = item.insert_range.unwrap_or(text_edit.range);
+                let Some(range) = lsp_range_to_char_range(document, range) else {
+                    self.editor.message =
+                        Some("LSP completion returned an invalid text edit".into());
+                    return;
+                };
+                (range, text_edit.new_text.as_str())
+            } else {
+                let cursor = document.cursor();
+                let is_completion_word = |character: char| {
+                    character.is_alphanumeric() || character == '_' || character == '$'
+                };
+                let mut start = cursor;
+                while start > 0 && is_completion_word(document.rope.char(start - 1)) {
+                    start -= 1;
+                }
+                let mut end = cursor;
+                while end < document.rope.len_chars() && is_completion_word(document.rope.char(end))
+                {
+                    end += 1;
+                }
+                (
+                    (start, end),
+                    item.insert_text.as_deref().unwrap_or(item.label.as_str()),
+                )
+            }
+        };
+
+        let expanded = if item.insert_text_format == Some(2) {
+            expand_lsp_snippet(primary_source)
+        } else {
+            ExpandedLspSnippet {
+                text: primary_source.to_string(),
+                cursor_char_offset: primary_source.chars().count(),
+                tabstops: Vec::new(),
+            }
+        };
+        let primary_start = primary_range.0;
+        let primary_cursor_offset = expanded.cursor_char_offset;
+        let relative_tabstops = expanded.tabstops.clone();
+
+        let mut edits = Vec::with_capacity(item.additional_text_edits.len() + 1);
+        {
+            let document = self.editor.active_buffer();
+            for edit in &item.additional_text_edits {
+                let Some((start, end)) = lsp_range_to_char_range(document, edit.range) else {
+                    self.editor.message =
+                        Some("LSP completion returned an invalid additional text edit".into());
+                    return;
+                };
+                edits.push(PreparedLspCompletionEdit {
+                    start,
+                    end,
+                    new_text: edit.new_text.clone(),
+                    primary: false,
+                });
+            }
+        }
+        edits.push(PreparedLspCompletionEdit {
+            start: primary_range.0,
+            end: primary_range.1,
+            new_text: expanded.text,
+            primary: true,
+        });
+
+        if lsp_completion_edits_overlap(&edits) {
+            self.editor.message = Some("LSP completion returned overlapping text edits".into());
+            return;
+        }
+
+        let mut final_primary_start = primary_start as isize;
+        for edit in edits.iter().filter(|edit| !edit.primary) {
+            if edit.end <= primary_start {
+                final_primary_start += edit.new_text.chars().count() as isize
+                    - edit.end.saturating_sub(edit.start) as isize;
+            }
+        }
+        let did_edit = edits
+            .iter()
+            .any(|edit| edit.start != edit.end || !edit.new_text.is_empty());
+
+        // Applying from the end of the document towards the beginning keeps
+        // all ranges in the coordinate space used by the LSP response.
+        edits.sort_by(|left, right| {
+            right
+                .start
+                .cmp(&left.start)
+                .then_with(|| right.end.cmp(&left.end))
+        });
+        let insert_mode = self.editor.mode == mode::Mode::Insert;
+        let document = self.editor.active_buffer_mut();
+        document.begin_transaction();
+        for edit in edits {
+            if edit.start < edit.end {
+                document.delete_range(edit.start, edit.end);
+            }
+            if !edit.new_text.is_empty() {
+                document.insert_text_at(edit.start, &edit.new_text);
+            }
+        }
+        let final_cursor = final_primary_start.max(0) as usize + primary_cursor_offset;
+        document.set_cursor(final_cursor.min(document.rope.len_chars()));
+        document.clear_anchor();
+        let cursors_after = document.cursors.clone();
+        document.history.update_cursors_after(&cursors_after);
+        document.commit_transaction();
+
+        let snippet_base = final_primary_start.max(0) as usize;
+        let snippet_session = if item.insert_text_format == Some(2)
+            && insert_mode
+            && document.cursors.len() == 1
+            && relative_tabstops.iter().any(|tabstop| tabstop.index != 0)
+        {
+            Some(LspSnippetSession {
+                document_id: document.id,
+                document_path: document.file_path.clone(),
+                expected_version: document.version,
+                tabstops: relative_tabstops
+                    .into_iter()
+                    .map(|tabstop| LspSnippetTabstop {
+                        index: tabstop.index,
+                        ranges: tabstop
+                            .ranges
+                            .into_iter()
+                            .map(|(start, end)| (snippet_base + start, snippet_base + end))
+                            .collect(),
+                    })
+                    .collect(),
+                active: 0,
+            })
+        } else {
+            None
+        };
+
+        self.lsp_snippet_session = snippet_session;
+        if self.lsp_snippet_session.is_some() {
+            self.select_active_lsp_snippet_tabstop();
+            self.editor.active_buffer_mut().begin_transaction();
+        }
+
+        if did_edit {
+            self.editor.mark_highlights_dirty();
+            self.emit_plugin_event(PluginEvent::BufferChanged {
+                doc_id: self.editor.active_buffer().id,
+            });
+            self.record_recent_project_edit_for_active_buffer();
+            self.queue_active_doc_git_refresh(false);
+        }
+    }
+
+    fn cancel_lsp_snippet_session(&mut self) {
+        let should_clear_selection = self.lsp_snippet_session.as_ref().is_some_and(|session| {
+            let document = self.editor.active_buffer();
+            document.id == session.document_id && document.file_path == session.document_path
+        });
+        self.lsp_snippet_session = None;
+        if should_clear_selection && self.editor.active_buffer().has_selection() {
+            self.editor.active_buffer_mut().clear_anchor();
+        }
+    }
+
+    fn lsp_snippet_session_is_current(&self) -> bool {
+        let Some(session) = self.lsp_snippet_session.as_ref() else {
+            return false;
+        };
+        let document = self.editor.active_buffer();
+        self.editor.mode == mode::Mode::Insert
+            && document.id == session.document_id
+            && document.file_path == session.document_path
+            && document.version == session.expected_version
+            && document.cursors.len() == 1
+            && session.active < session.tabstops.len()
+    }
+
+    fn select_active_lsp_snippet_tabstop(&mut self) {
+        if !self.lsp_snippet_session_is_current() {
+            self.cancel_lsp_snippet_session();
+            return;
+        }
+        let (start, end, final_tabstop) = self
+            .lsp_snippet_session
+            .as_ref()
+            .and_then(|session| session.tabstops.get(session.active))
+            .and_then(|tabstop| {
+                tabstop
+                    .ranges
+                    .first()
+                    .copied()
+                    .map(|range| (range.0, range.1, tabstop.index == 0))
+            })
+            .expect("current snippet tabstop has a primary range");
+        let document = self.editor.active_buffer_mut();
+        let start = start.min(document.rope.len_chars());
+        let end = end.min(document.rope.len_chars()).max(start);
+        document.cursors = vec![end];
+        document.selections = vec![if start < end {
+            Some(Selection::head(start, end))
+        } else {
+            None
+        }];
+        if final_tabstop {
+            document.cursors[0] = start;
+            document.selections[0] = None;
+        }
+    }
+
+    fn move_lsp_snippet_tabstop(&mut self, backwards: bool) -> bool {
+        if !self.lsp_snippet_session_is_current() {
+            self.cancel_lsp_snippet_session();
+            return false;
+        }
+        // A completion list is correlated with the old cursor position. Once
+        // Tab moves the snippet selection, keeping it visible would both be
+        // stale and steal the next Tab from the snippet session.
+        self.compositor.close_lsp_completion();
+        self.compositor.close_markdown_link_hover();
+        let session = self
+            .lsp_snippet_session
+            .as_mut()
+            .expect("snippet session was checked");
+        if backwards {
+            if session.active == 0 {
+                return true;
+            }
+            session.active -= 1;
+        } else if session.active + 1 < session.tabstops.len() {
+            session.active += 1;
+        } else {
+            self.cancel_lsp_snippet_session();
+            return true;
+        }
+        let final_tabstop = session.tabstops[session.active].index == 0;
+        self.select_active_lsp_snippet_tabstop();
+        if final_tabstop {
+            self.lsp_snippet_session = None;
+        }
+        true
+    }
+
+    fn lsp_snippet_edit_plan(&self, action: &CoreAction) -> Option<LspSnippetEditPlan> {
+        if !self.lsp_snippet_session_is_current() {
+            return None;
+        }
+        let session = self.lsp_snippet_session.as_ref()?;
+        let tabstop = session.tabstops.get(session.active)?;
+        if tabstop.index == 0 {
+            return None;
+        }
+        let (placeholder_start, placeholder_end) = *tabstop.ranges.first()?;
+        let document = self.editor.active_buffer();
+        let (selection_start, selection_end) = match document.selection_range() {
+            Some(range) if range == (placeholder_start, placeholder_end) => range,
+            Some(_) => return None,
+            None => {
+                let cursor = document.cursor();
+                if !(placeholder_start..=placeholder_end).contains(&cursor) {
+                    return None;
+                }
+                (cursor, cursor)
+            }
+        };
+
+        match action {
+            CoreAction::InsertChar(character) if *character != '\t' => Some(LspSnippetEditPlan {
+                start: selection_start,
+                end: selection_end,
+                inserted: character.to_string(),
+            }),
+            CoreAction::InsertText(text) => Some(LspSnippetEditPlan {
+                start: selection_start,
+                end: selection_end,
+                inserted: normalize_lsp_snippet_input(text),
+            }),
+            CoreAction::DeleteBackward if selection_start < selection_end => {
+                Some(LspSnippetEditPlan {
+                    start: selection_start,
+                    end: selection_end,
+                    inserted: String::new(),
+                })
+            }
+            CoreAction::DeleteBackward if selection_start > placeholder_start => {
+                Some(LspSnippetEditPlan {
+                    start: selection_start - 1,
+                    end: selection_start,
+                    inserted: String::new(),
+                })
+            }
+            CoreAction::DeleteForward if selection_start < selection_end => {
+                Some(LspSnippetEditPlan {
+                    start: selection_start,
+                    end: selection_end,
+                    inserted: String::new(),
+                })
+            }
+            CoreAction::DeleteForward if selection_start < placeholder_end => {
+                Some(LspSnippetEditPlan {
+                    start: selection_start,
+                    end: selection_start + 1,
+                    inserted: String::new(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_lsp_snippet_edit(&mut self, action: &CoreAction) -> bool {
+        let Some(plan) = self.lsp_snippet_edit_plan(action) else {
+            return false;
+        };
+        let (active, active_number, old_ranges) = {
+            let session = self
+                .lsp_snippet_session
+                .as_ref()
+                .expect("snippet edit plan requires a session");
+            (
+                session.active,
+                session.tabstops[session.active].index,
+                session.tabstops[session.active].ranges.clone(),
+            )
+        };
+        let (primary_start, primary_end) = old_ranges[0];
+        let document = self.editor.active_buffer();
+        let old_value = document.rope.slice(primary_start..primary_end).to_string();
+        let relative_start = plan.start.saturating_sub(primary_start);
+        let relative_end = plan.end.saturating_sub(primary_start);
+        let old_chars = old_value.chars().collect::<Vec<_>>();
+        if relative_start > relative_end || relative_end > old_chars.len() {
+            self.cancel_lsp_snippet_session();
+            return false;
+        }
+        let mut new_value = old_chars[..relative_start].iter().collect::<String>();
+        new_value.push_str(&plan.inserted);
+        new_value.extend(old_chars[relative_end..].iter());
+        let inserted_chars = plan.inserted.chars().count();
+        let new_cursor_relative = relative_start + inserted_chars;
+        let new_len = new_value.chars().count();
+
+        let mut replacements = old_ranges
+            .iter()
+            .copied()
+            .map(|(start, end)| (start, end, new_len))
+            .collect::<Vec<_>>();
+        replacements.sort_unstable_by_key(|(start, _, _)| *start);
+        if replacements
+            .windows(2)
+            .any(|ranges| ranges[0].1 > ranges[1].0)
+        {
+            self.cancel_lsp_snippet_session();
+            return false;
+        }
+
+        self.queue_insert_edit_jump_line();
+        {
+            let document = self.editor.active_buffer_mut();
+            document.clear_anchor();
+            for (start, end, _) in replacements.iter().rev().copied() {
+                if start < end {
+                    document.delete_range(start, end);
+                }
+                if !new_value.is_empty() {
+                    document.insert_text_at(start, &new_value);
+                }
+            }
+        }
+
+        let map_position = |position: usize| -> Option<usize> {
+            let mut shift = 0isize;
+            for (start, end, replacement_len) in &replacements {
+                if position < *start {
+                    break;
+                }
+                if position > *start && position < *end {
+                    return None;
+                }
+                if position >= *end {
+                    shift += *replacement_len as isize - end.saturating_sub(*start) as isize;
+                }
+            }
+            Some((position as isize + shift).max(0) as usize)
+        };
+        let overlaps_replacement = |range: (usize, usize)| {
+            replacements.iter().any(|(start, end, _)| {
+                if range.0 == range.1 {
+                    range.0 > *start && range.0 < *end
+                } else {
+                    range.0 < *end && *start < range.1
+                }
+            })
+        };
+
+        let session = self
+            .lsp_snippet_session
+            .as_mut()
+            .expect("snippet session survives a compatible edit");
+        let mut mapped_active_ranges = Vec::with_capacity(replacements.len());
+        let mut shift = 0isize;
+        for (start, end, replacement_len) in &replacements {
+            let mapped_start = (*start as isize + shift).max(0) as usize;
+            mapped_active_ranges.push((mapped_start, mapped_start + replacement_len));
+            shift += *replacement_len as isize - end.saturating_sub(*start) as isize;
+        }
+        for (index, tabstop) in session.tabstops.iter_mut().enumerate() {
+            if index == active {
+                tabstop.ranges = mapped_active_ranges.clone();
+                continue;
+            }
+            tabstop.ranges = tabstop
+                .ranges
+                .iter()
+                .copied()
+                .filter(|range| !overlaps_replacement(*range))
+                .filter_map(|(start, end)| Some((map_position(start)?, map_position(end)?)))
+                .collect();
+        }
+        session
+            .tabstops
+            .retain(|tabstop| !tabstop.ranges.is_empty());
+        session.active = session
+            .tabstops
+            .iter()
+            .position(|tabstop| tabstop.index == active_number)
+            .unwrap_or_else(|| active.min(session.tabstops.len().saturating_sub(1)));
+
+        let primary_start = session.tabstops[session.active].ranges[0].0;
+        let document = self.editor.active_buffer_mut();
+        document.cursors =
+            vec![(primary_start + new_cursor_relative).min(document.rope.len_chars())];
+        document.selections = vec![None];
+        let cursors_after = document.cursors.clone();
+        document.history.update_cursors_after(&cursors_after);
+        session.expected_version = document.version;
+        self.editor.mark_highlights_dirty();
+        true
+    }
+
+    fn apply_lsp_workspace_edit(
+        &mut self,
+        edit: &crate::core::lsp_types::LspWorkspaceEdit,
+    ) -> Result<(), String> {
+        let changed =
+            apply_lsp_workspace_edit_to_editor(&mut self.editor, &self.project_root, edit)?;
+        self.editor.mark_highlights_dirty();
+        for doc_id in &changed {
+            self.emit_plugin_event(PluginEvent::BufferChanged { doc_id: *doc_id });
+        }
+        if changed.contains(&self.editor.active_buffer().id) {
+            self.record_recent_project_edit_for_active_buffer();
+            self.queue_active_doc_git_refresh(false);
+        }
+        Ok(())
+    }
+
+    fn save_active_buffer_now(&mut self, format_error: Option<String>) {
+        let doc_id = self.editor.active_buffer().id;
+        match self.editor.active_buffer_mut().save() {
+            Ok(message) => {
+                debug_log!(&self.config, "save: ok");
+                self.editor.message = Some(match format_error {
+                    Some(error) => format!("{message} (format-on-save skipped: {error})"),
+                    None => message,
+                });
+                self.emit_plugin_event(PluginEvent::BufferSaved { doc_id });
+            }
+            Err(error) => {
+                debug_log!(&self.config, "save: failed: {}", error);
+                self.editor.message = Some(format!("Save failed: {error}"));
+            }
+        }
+    }
+
+    fn request_save_active_buffer(&mut self) {
+        if !self.config.lsp.format_on_save || !self.plugin_host.has_command("lsp.format") {
+            self.save_active_buffer_now(None);
+            return;
+        }
+
+        let (document_id, generation, path) = {
+            let document = self.editor.active_buffer();
+            (document.id, document.version, document.file_path.clone())
+        };
+        let Some(path) = path else {
+            self.save_active_buffer_now(None);
+            return;
+        };
+        let Some(uri) = crate::command::lsp::path_to_file_uri(&path) else {
+            self.save_active_buffer_now(Some("file URI could not be created".to_string()));
+            return;
+        };
+        let mut context = crate::core::lsp_types::LspRequestContext::document(uri, generation);
+        context.request_token = Some(self.next_lsp_save_request_token);
+        self.next_lsp_save_request_token = self.next_lsp_save_request_token.wrapping_add(1).max(1);
+        if self.pending_lsp_save.as_ref().is_some_and(|pending| {
+            pending.document_id == document_id && pending.path == path && pending.context == context
+        }) {
+            self.editor.message = Some("Format-on-save is already pending".to_string());
+            return;
+        }
+        self.pending_lsp_save = Some(PendingLspSave {
+            document_id,
+            path,
+            context: context.clone(),
+        });
+        self.editor.message = Some("Formatting before save…".to_string());
+        self.emit_plugin_event(PluginEvent::LspFormatBeforeSaveRequested {
+            doc_id: document_id,
+            context,
+        });
+    }
+
+    fn finish_lsp_format_before_save(
+        &mut self,
+        context: crate::core::lsp_types::LspRequestContext,
+        edit: Option<crate::core::lsp_types::LspWorkspaceEdit>,
+        error: Option<String>,
+    ) {
+        if !self
+            .pending_lsp_save
+            .as_ref()
+            .is_some_and(|pending| pending.context == context)
+        {
+            return;
+        }
+        let Some(pending) = self.pending_lsp_save.take() else {
+            return;
+        };
+        let document = self.editor.active_buffer();
+        let current_path = document.file_path.as_ref();
+        if pending.context != context
+            || document.id != pending.document_id
+            || current_path != Some(&pending.path)
+            || document.version != context.generation
+            || context.uri.as_deref()
+                != current_path
+                    .and_then(|path| crate::command::lsp::path_to_file_uri(path))
+                    .as_deref()
+        {
+            self.editor.message = Some(
+                "Canceled stale format-on-save; the buffer was not written (save again)"
+                    .to_string(),
+            );
+            return;
+        }
+
+        let format_error = if let Some(edit) = edit {
+            self.apply_lsp_workspace_edit(&edit).err().or(error)
+        } else {
+            error
+        };
+        self.save_active_buffer_now(format_error);
+    }
+
     fn open_jump_list_picker(&mut self) {
         let jump_entries = self.editor.jump_list_entries();
         let entries: Vec<JumpPickerEntry> = jump_entries
@@ -1914,7 +2634,7 @@ impl App {
             })
             .collect();
         let palette = Palette::new_jump_picker(entries);
-        self.compositor.push_palette(palette);
+        self.push_palette(palette);
     }
 
     fn symbol_preview_lines_for_line(&self, line: usize) -> Vec<String> {
@@ -2166,12 +2886,14 @@ impl App {
                             continue;
                         }
 
-                        let event_result = self.compositor.handle_key(
+                        let snippet_tabstops_active = self.lsp_snippet_session_is_current();
+                        let event_result = self.compositor.handle_key_with_snippet_tabstops(
                             key_event,
                             &self.registry,
                             &self.editor.language_registry,
                             &self.config,
                             &self.key_state,
+                            snippet_tabstops_active,
                         );
 
                         match event_result {
@@ -2299,6 +3021,9 @@ impl App {
 
     /// Dispatch an action. Returns true if the editor should quit.
     fn dispatch(&mut self, action: Action) -> bool {
+        if self.lsp_snippet_session.is_some() && !matches!(&action, Action::Core(_)) {
+            self.cancel_lsp_snippet_session();
+        }
         let should_quit = match action {
             Action::Core(action) => self.dispatch_core(action),
             Action::Ui(action) => {
@@ -2474,6 +3199,7 @@ impl App {
     }
 
     fn apply_config_runtime(&mut self, config: Config) -> Option<String> {
+        self.pending_lsp_save = None;
         crate::ui::popup_layout::set_popup_percent(
             config.ui.popup_width_percent,
             config.ui.popup_height_percent,
@@ -2516,6 +3242,55 @@ impl App {
     }
 
     fn emit_plugin_event(&mut self, event: PluginEvent) {
+        let cancel_pending_save =
+            self.pending_lsp_save
+                .as_ref()
+                .is_some_and(|pending| match &event {
+                    PluginEvent::BufferChanged { doc_id }
+                    | PluginEvent::BufferPathChanged { doc_id, .. }
+                    | PluginEvent::BufferClosed { doc_id, .. } => *doc_id == pending.document_id,
+                    PluginEvent::BufferActivated { doc_id } => *doc_id != pending.document_id,
+                    _ => false,
+                });
+        if cancel_pending_save {
+            self.pending_lsp_save = None;
+            self.editor.message = Some(
+                "Canceled stale format-on-save; the buffer was not written (save again)"
+                    .to_string(),
+            );
+        }
+        let stale_inlay_doc = match &event {
+            PluginEvent::BufferChanged { doc_id }
+            | PluginEvent::BufferPathChanged { doc_id, .. } => Some(*doc_id),
+            _ => None,
+        };
+        if let Some(doc_id) = stale_inlay_doc
+            && let Some(document) = self.editor.buffer_by_id_mut(doc_id)
+        {
+            document.lsp_inlay_hints.clear();
+            document.lsp_document_highlights.clear();
+        }
+        if matches!(
+            event,
+            PluginEvent::BufferActivated { .. }
+                | PluginEvent::BufferPathChanged { .. }
+                | PluginEvent::BufferClosed { .. }
+        ) {
+            self.compositor.close_lsp_documentation();
+        } else if matches!(event, PluginEvent::BufferChanged { .. }) {
+            // Hover describes the position before the edit and is immediately
+            // stale. Signature help, however, should remain visible while the
+            // user types arguments and only closes when the call is ended.
+            self.compositor.close_lsp_hover();
+            let document = self.editor.active_buffer();
+            if document
+                .cursor()
+                .checked_sub(1)
+                .is_some_and(|index| document.rope.char(index) == ')')
+            {
+                self.compositor.close_lsp_signature_help();
+            }
+        }
         if matches!(event, PluginEvent::BufferActivated { .. }) {
             self.record_recent_project_open_for_active_buffer();
         }
@@ -2531,6 +3306,23 @@ impl App {
         let ctx = PluginContext::new(&self.editor, &self.project_root, &self.config);
         let outputs = self.plugin_host.poll(&ctx);
         self.apply_plugin_outputs(outputs);
+    }
+
+    fn active_document_matches_lsp_response(&self, uri: &str, generation: u64) -> bool {
+        let document = self.editor.active_buffer();
+        document.version == generation
+            && document
+                .file_path
+                .as_deref()
+                .and_then(crate::command::lsp::path_to_file_uri)
+                .as_deref()
+                == Some(uri)
+    }
+
+    fn active_document_matches_lsp_completion(&self, context: &LspCompletionContext) -> bool {
+        self.active_document_matches_lsp_response(&context.uri, context.generation)
+            && self.editor.active_buffer().cursor_position_utf16()
+                == (context.line, context.character_utf16)
     }
 
     fn apply_plugin_outputs(&mut self, outputs: Vec<PluginOutput>) {
@@ -2555,11 +3347,218 @@ impl App {
                 } => {
                     self.open_lsp_references_picker(caller_label, locations);
                 }
-                PluginOutput::SetDiagnostics { path, diagnostics } => {
-                    self.editor.set_lsp_diagnostics_for_path(&path, diagnostics);
+                PluginOutput::OpenLspSymbolPicker {
+                    caller_label,
+                    entries,
+                } => {
+                    self.open_lsp_symbol_picker(caller_label, entries);
+                }
+                PluginOutput::OpenLspDiagnosticsPicker {
+                    caller_label,
+                    diagnostics,
+                } => {
+                    self.open_lsp_diagnostics_picker(caller_label, diagnostics);
+                }
+                PluginOutput::SetDiagnostics {
+                    path,
+                    version,
+                    diagnostics,
+                } => {
+                    self.editor
+                        .set_lsp_diagnostics_for_path(&path, version, diagnostics);
                 }
                 PluginOutput::ClearDiagnostics { path } => {
                     self.editor.clear_lsp_diagnostics_for_path(&path);
+                }
+                PluginOutput::ShowLspCompletions { context, items } => {
+                    if self.active_document_matches_lsp_completion(&context) {
+                        self.compositor.set_lsp_completion_items(context, items);
+                        if let Some((context, item)) =
+                            self.compositor.selected_lsp_completion_resolve_request()
+                        {
+                            self.emit_plugin_event(PluginEvent::LspCompletionResolveRequested {
+                                context,
+                                item,
+                                accept_after_resolve: false,
+                            });
+                        }
+                    }
+                }
+                PluginOutput::ApplyResolvedLspCompletion { context, item } => {
+                    if self.active_document_matches_lsp_completion(&context) {
+                        self.emit_plugin_event(PluginEvent::LspCompletionClosed {
+                            context: context.clone(),
+                        });
+                        self.apply_lsp_completion_item(&item);
+                    } else {
+                        self.compositor.close_lsp_completion();
+                        self.editor.message =
+                            Some("Discarded stale resolved LSP completion".to_string());
+                    }
+                }
+                PluginOutput::CloseLspCompletion => {
+                    self.compositor.close_lsp_completion();
+                }
+                PluginOutput::ShowLspHover {
+                    uri,
+                    generation,
+                    contents,
+                } => {
+                    if self.active_document_matches_lsp_response(&uri, generation) {
+                        self.compositor.show_lsp_hover(contents);
+                    }
+                }
+                PluginOutput::ShowLspSignatureHelp {
+                    uri,
+                    generation,
+                    signature_help,
+                } => {
+                    if self.active_document_matches_lsp_response(&uri, generation) {
+                        self.compositor.show_lsp_signature_help(signature_help);
+                    }
+                }
+                PluginOutput::SetLspInlayHints {
+                    uri,
+                    generation,
+                    hints,
+                } => {
+                    if self.active_document_matches_lsp_response(&uri, generation) {
+                        self.editor.active_buffer_mut().lsp_inlay_hints = hints;
+                    }
+                }
+                PluginOutput::ClearLspInlayHints { uri } => {
+                    if let Some(path) = crate::command::lsp::file_uri_to_path(&uri)
+                        && let Some(document) = self.editor.buffer_by_path_mut(&path)
+                    {
+                        document.lsp_inlay_hints.clear();
+                    }
+                }
+                PluginOutput::SetLspDocumentHighlights {
+                    context,
+                    highlights,
+                } => {
+                    if let Some(uri) = context.uri.as_deref()
+                        && self.active_document_matches_lsp_response(uri, context.generation)
+                        && self.editor.active_buffer().cursor_position_utf16()
+                            == (
+                                context.line.unwrap_or(u32::MAX),
+                                context.character_utf16.unwrap_or(u32::MAX),
+                            )
+                    {
+                        self.editor.active_buffer_mut().lsp_document_highlights = highlights;
+                    }
+                }
+                PluginOutput::ClearLspDocumentHighlights { uri } => {
+                    if let Some(path) = crate::command::lsp::file_uri_to_path(&uri)
+                        && let Some(document) = self.editor.buffer_by_path_mut(&path)
+                    {
+                        document.lsp_document_highlights.clear();
+                    }
+                }
+                PluginOutput::SetLspDocumentColors {
+                    uri,
+                    generation,
+                    colors,
+                } => {
+                    if let Some(path) = crate::command::lsp::file_uri_to_path(&uri)
+                        && let Some(document) = self.editor.buffer_by_path_mut(&path)
+                        && document.version == generation
+                    {
+                        document.lsp_document_colors = colors;
+                    }
+                }
+                PluginOutput::ClearLspDocumentColors { uri } => {
+                    if let Some(path) = crate::command::lsp::file_uri_to_path(&uri)
+                        && let Some(document) = self.editor.buffer_by_path_mut(&path)
+                    {
+                        document.lsp_document_colors.clear();
+                    }
+                }
+                PluginOutput::ApplyLspWorkspaceEdit { edit, label } => {
+                    if let Err(error) = self.apply_lsp_workspace_edit(&edit) {
+                        self.editor.message = Some(format!("{label} failed: {error}"));
+                    } else {
+                        self.editor.message = Some(format!("{label} applied"));
+                    }
+                }
+                PluginOutput::FinishLspFormatBeforeSave {
+                    context,
+                    edit,
+                    error,
+                } => self.finish_lsp_format_before_save(context, edit, error),
+                PluginOutput::PromptLspRename(prompt) => {
+                    if let Some(uri) = prompt.context.uri.as_deref()
+                        && self.active_document_matches_lsp_response(uri, prompt.context.generation)
+                    {
+                        self.compositor.show_lsp_rename(prompt);
+                    }
+                }
+                PluginOutput::ShowLspCodeActions(actions) => {
+                    let current = actions.first().is_some_and(|selection| {
+                        selection.context.uri.as_deref().is_some_and(|uri| {
+                            self.active_document_matches_lsp_response(
+                                uri,
+                                selection.context.generation,
+                            )
+                        })
+                    });
+                    if current {
+                        self.compositor.show_lsp_code_actions(actions);
+                    }
+                }
+                PluginOutput::ShowLspDocumentLinks(links) => {
+                    let current = links.first().is_some_and(|selection| {
+                        selection.context.uri.as_deref().is_some_and(|uri| {
+                            self.active_document_matches_lsp_response(
+                                uri,
+                                selection.context.generation,
+                            )
+                        })
+                    });
+                    if current {
+                        self.compositor.show_lsp_document_links(links);
+                    }
+                }
+                PluginOutput::ApplyLspCodeAction(selection) => {
+                    let current = selection.context.uri.as_deref().is_some_and(|uri| {
+                        self.active_document_matches_lsp_response(uri, selection.context.generation)
+                    });
+                    if !current {
+                        self.editor.message = Some("Discarded stale LSP code action".to_string());
+                        continue;
+                    }
+                    if let Some(edit) = selection.action.edit.as_ref()
+                        && let Err(error) = self.apply_lsp_workspace_edit(edit)
+                    {
+                        self.editor.message = Some(format!(
+                            "Code action '{}' failed: {error}",
+                            selection.action.title
+                        ));
+                        continue;
+                    }
+                    if let Some(command) = selection.action.command {
+                        let document = self.editor.active_buffer();
+                        let context = selection
+                            .context
+                            .uri
+                            .as_deref()
+                            .map(|uri| {
+                                crate::core::lsp_types::LspRequestContext::document(
+                                    uri,
+                                    document.version,
+                                )
+                            })
+                            .unwrap_or(selection.context);
+                        self.emit_plugin_event(PluginEvent::LspExecuteCommand {
+                            server: selection.server,
+                            context,
+                            command,
+                            origin: crate::core::lsp_types::LspCommandOrigin::CodeAction,
+                        });
+                    } else {
+                        self.editor.message =
+                            Some(format!("Code action '{}' applied", selection.action.title));
+                    }
                 }
                 PluginOutput::LspGotoDefinitionUnavailable => {
                     self.goto_definition_via_symbol_index();
@@ -2767,14 +3766,14 @@ impl App {
                     && !self.git_index_snapshot.branches_ready)
             {
                 let palette = Palette::new_git_branch_picker(Vec::new());
-                self.compositor.push_palette(palette);
+                self.push_palette(palette);
                 self.editor.message = Some("Indexing git branches...".to_string());
                 return Ok(());
             }
             return Err("No local branches found".to_string());
         }
         let palette = Palette::new_git_branch_picker(entries);
-        self.compositor.push_palette(palette);
+        self.push_palette(palette);
         Ok(())
     }
 
@@ -2791,14 +3790,14 @@ impl App {
                     && !self.git_index_snapshot.branches_ready)
             {
                 let palette = Palette::new_git_branch_compare_picker(Vec::new());
-                self.compositor.push_palette(palette);
+                self.push_palette(palette);
                 self.editor.message = Some("Indexing git branches...".to_string());
                 return Ok(());
             }
             return Err("No local branches found".to_string());
         }
         let palette = Palette::new_git_branch_compare_picker(entries);
-        self.compositor.push_palette(palette);
+        self.push_palette(palette);
         Ok(())
     }
 
@@ -2815,14 +3814,14 @@ impl App {
                     && !self.git_index_snapshot.branches_ready)
             {
                 let palette = Palette::new_git_branch_compare_sidebar_picker(Vec::new());
-                self.compositor.push_palette(palette);
+                self.push_palette(palette);
                 self.editor.message = Some("Indexing git branches...".to_string());
                 return Ok(());
             }
             return Err("No local branches found".to_string());
         }
         let palette = Palette::new_git_branch_compare_sidebar_picker(entries);
-        self.compositor.push_palette(palette);
+        self.push_palette(palette);
         Ok(())
     }
 
@@ -3031,6 +4030,9 @@ impl App {
             return;
         }
 
+        // Rebuilding the plugin host invalidates the formatter that owns an
+        // intercepted save. A late output from the old host must not write.
+        self.pending_lsp_save = None;
         self.project_root = new_root;
         self.discovered_repos = crate::project::discover_sub_repos(&self.project_root);
         self.git_multi_index_snapshots.clear();
@@ -3105,6 +4107,523 @@ impl App {
         let json = String::from_utf8_lossy(&output.stdout);
         crate::ui::overlays::github::issue_picker::parse_gh_issue_json(&json)
     }
+}
+
+fn lsp_range_to_char_range(document: &Document, range: LspRange) -> Option<(usize, usize)> {
+    fn position_to_char(document: &Document, line: usize, character_utf16: usize) -> Option<usize> {
+        if line >= document.rope.len_lines() {
+            return None;
+        }
+        let line_start = document.rope.line_to_char(line);
+        Some(line_start + document.utf16_to_char_col(line, character_utf16))
+    }
+
+    let start = position_to_char(document, range.start.line, range.start.character_utf16)?;
+    let end = position_to_char(document, range.end.line, range.end.character_utf16)?;
+    (start <= end).then_some((start, end))
+}
+
+fn strict_lsp_range_to_char_range(document: &Document, range: LspRange) -> Option<(usize, usize)> {
+    fn position_to_char(document: &Document, line: usize, character_utf16: usize) -> Option<usize> {
+        if line >= document.rope.len_lines() {
+            return None;
+        }
+        let line_start = document.rope.line_to_char(line);
+        let line_text = document.rope.line(line).to_string();
+        let line_text = line_text.strip_suffix('\n').unwrap_or(&line_text);
+        let line_text = line_text.strip_suffix('\r').unwrap_or(line_text);
+        let mut units = 0usize;
+        let mut chars = 0usize;
+        if character_utf16 == 0 {
+            return Some(line_start);
+        }
+        for character in line_text.chars() {
+            units += character.len_utf16();
+            chars += 1;
+            if units == character_utf16 {
+                return Some(line_start + chars);
+            }
+            if units > character_utf16 {
+                return None;
+            }
+        }
+        (units == character_utf16).then_some(line_start + chars)
+    }
+
+    let start = position_to_char(document, range.start.line, range.start.character_utf16)?;
+    let end = position_to_char(document, range.end.line, range.end.character_utf16)?;
+    (start <= end).then_some((start, end))
+}
+
+fn lsp_text_edits_overlap(edits: &[PreparedLspTextEdit]) -> bool {
+    edits.iter().enumerate().any(|(index, left)| {
+        edits[index + 1..].iter().any(|right| {
+            if left.start == left.end && right.start == right.end {
+                left.start == right.start
+            } else if left.start == left.end {
+                left.start > right.start && left.start < right.end
+            } else if right.start == right.end {
+                right.start > left.start && right.start < left.end
+            } else {
+                left.start < right.end && right.start < left.end
+            }
+        })
+    })
+}
+
+fn normalized_lsp_edit_path(path: &Path) -> Option<PathBuf> {
+    crate::command::lsp::path_to_file_uri(path)
+        .as_deref()
+        .and_then(crate::command::lsp::file_uri_to_path)
+}
+
+fn prepare_lsp_workspace_edit(
+    editor: &Editor,
+    project_root: &Path,
+    edit: &crate::core::lsp_types::LspWorkspaceEdit,
+) -> Result<Vec<PreparedLspDocumentEdits>, String> {
+    use crate::core::lsp_types::LspDocumentChange;
+
+    let root = normalized_lsp_edit_path(project_root)
+        .ok_or_else(|| "workspace root cannot be normalized".to_string())?;
+    let mut targets = HashSet::new();
+    let mut prepared = Vec::new();
+
+    for change in &edit.document_changes {
+        let text_document_edit = match change {
+            LspDocumentChange::TextDocumentEdit(edit) => edit,
+            LspDocumentChange::CreateFile { uri } => {
+                return Err(format!("resource create is not supported: {uri}"));
+            }
+            LspDocumentChange::RenameFile { old_uri, new_uri } => {
+                return Err(format!(
+                    "resource rename is not supported: {old_uri} -> {new_uri}"
+                ));
+            }
+            LspDocumentChange::DeleteFile { uri } => {
+                return Err(format!("resource delete is not supported: {uri}"));
+            }
+        };
+        let uri = &text_document_edit.text_document.uri;
+        let raw_path = crate::command::lsp::file_uri_to_path(uri)
+            .ok_or_else(|| format!("workspace edit URI is not a local file: {uri}"))?;
+        let path = normalized_lsp_edit_path(&raw_path)
+            .ok_or_else(|| format!("workspace edit path cannot be normalized: {uri}"))?;
+        if !path.starts_with(&root) {
+            return Err(format!(
+                "workspace edit target is outside the workspace: {}",
+                path.display()
+            ));
+        }
+        if !targets.insert(path.clone()) {
+            return Err(format!(
+                "workspace edit contains duplicate document changes: {}",
+                path.display()
+            ));
+        }
+
+        let existing = editor.buffer_by_path(&path);
+        if existing.is_none() && !path.is_file() {
+            return Err(format!(
+                "workspace edit target is not an open or existing file: {}",
+                path.display()
+            ));
+        }
+        if let Some(version) = text_document_edit.text_document.version {
+            let Some(expected_generation) = text_document_edit.text_document.editor_generation
+            else {
+                return Err(format!(
+                    "versioned workspace edit cannot be safely validated for {} (wire version {version}); refusing to apply",
+                    path.display()
+                ));
+            };
+            let Some(document) = existing else {
+                return Err(format!(
+                    "versioned workspace edit targets an unopened document: {}",
+                    path.display()
+                ));
+            };
+            if document.version != expected_generation {
+                return Err(format!(
+                    "versioned workspace edit is stale for {} (expected editor generation {expected_generation}, current {})",
+                    path.display(),
+                    document.version
+                ));
+            }
+        }
+
+        let temporary;
+        let document = if let Some(document) = existing {
+            document
+        } else {
+            temporary = Document::from_file(0, &path.to_string_lossy());
+            &temporary
+        };
+        let mut edits = text_document_edit
+            .edits
+            .iter()
+            .map(|edit| {
+                let (start, end) = strict_lsp_range_to_char_range(document, edit.range)
+                    .ok_or_else(|| {
+                        format!("workspace edit contains an invalid UTF-16 range for {uri}")
+                    })?;
+                Ok(PreparedLspTextEdit {
+                    start,
+                    end,
+                    new_text: edit.new_text.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if lsp_text_edits_overlap(&edits) {
+            return Err(format!(
+                "workspace edit contains overlapping edits for {}",
+                path.display()
+            ));
+        }
+        edits.sort_by(|left, right| {
+            right
+                .start
+                .cmp(&left.start)
+                .then_with(|| right.end.cmp(&left.end))
+        });
+        prepared.push(PreparedLspDocumentEdits {
+            path,
+            document_id: existing.map(|document| document.id),
+            edits,
+        });
+    }
+    Ok(prepared)
+}
+
+fn apply_lsp_workspace_edit_to_editor(
+    editor: &mut Editor,
+    project_root: &Path,
+    edit: &crate::core::lsp_types::LspWorkspaceEdit,
+) -> Result<Vec<usize>, String> {
+    let prepared = prepare_lsp_workspace_edit(editor, project_root, edit)?;
+    let mut changed = Vec::new();
+    for document_edits in prepared {
+        let doc_id = document_edits
+            .document_id
+            .unwrap_or_else(|| editor.ensure_file_buffer(&document_edits.path));
+        let document = editor
+            .buffer_by_id_mut(doc_id)
+            .ok_or_else(|| format!("workspace edit buffer disappeared: {doc_id}"))?;
+        document.flush_transaction();
+        document.begin_transaction();
+        let mut did_edit = false;
+        for edit in document_edits.edits {
+            if edit.start == edit.end && edit.new_text.is_empty() {
+                continue;
+            }
+            if edit.start < edit.end {
+                document.delete_range(edit.start, edit.end);
+            }
+            if !edit.new_text.is_empty() {
+                document.insert_text_at(edit.start, &edit.new_text);
+            }
+            did_edit = true;
+        }
+        let cursors_after = document.cursors.clone();
+        document.history.update_cursors_after(&cursors_after);
+        document.commit_transaction();
+        if did_edit {
+            changed.push(doc_id);
+        }
+    }
+    Ok(changed)
+}
+
+fn lsp_completion_edits_overlap(edits: &[PreparedLspCompletionEdit]) -> bool {
+    for (index, left) in edits.iter().enumerate() {
+        for right in &edits[index + 1..] {
+            let overlap = if left.start == left.end && right.start == right.end {
+                left.start == right.start
+            } else if left.start == left.end {
+                left.start > right.start && left.start < right.end
+            } else if right.start == right.end {
+                right.start > left.start && right.start < left.end
+            } else {
+                left.start < right.end && right.start < left.end
+            };
+            if overlap {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expand_lsp_snippet(snippet: &str) -> ExpandedLspSnippet {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Part {
+        Text(String),
+        Tabstop {
+            index: u32,
+            default: Option<Vec<Part>>,
+        },
+    }
+
+    fn push_text(parts: &mut Vec<Part>, text: impl Into<String>) {
+        let text = text.into();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(Part::Text(existing)) = parts.last_mut() {
+            existing.push_str(&text);
+        } else {
+            parts.push(Part::Text(text));
+        }
+    }
+
+    fn matching_brace(chars: &[char], start: usize) -> Option<usize> {
+        let mut depth = 1usize;
+        let mut index = start;
+        while index < chars.len() {
+            if chars[index] == '\\' {
+                index = (index + 2).min(chars.len());
+                continue;
+            }
+            if chars[index] == '$' && chars.get(index + 1) == Some(&'{') {
+                depth += 1;
+                index += 2;
+                continue;
+            }
+            if chars[index] == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn first_choice(chars: &[char]) -> String {
+        let mut output = String::new();
+        let mut index = 0usize;
+        while index < chars.len() {
+            if chars[index] == '\\' && index + 1 < chars.len() {
+                output.push(chars[index + 1]);
+                index += 2;
+            } else if chars[index] == ',' {
+                break;
+            } else {
+                output.push(chars[index]);
+                index += 1;
+            }
+        }
+        output
+    }
+
+    fn parse(chars: &[char]) -> Vec<Part> {
+        let mut parts = Vec::new();
+        let mut index = 0usize;
+        while index < chars.len() {
+            if chars[index] == '\\' && index + 1 < chars.len() {
+                push_text(&mut parts, chars[index + 1].to_string());
+                index += 2;
+                continue;
+            }
+            if chars[index] != '$' || index + 1 >= chars.len() {
+                push_text(&mut parts, chars[index].to_string());
+                index += 1;
+                continue;
+            }
+
+            if chars[index + 1].is_ascii_digit() {
+                let mut end = index + 1;
+                while end < chars.len() && chars[end].is_ascii_digit() {
+                    end += 1;
+                }
+                let id: String = chars[index + 1..end].iter().collect();
+                if let Ok(tabstop_index) = id.parse::<u32>() {
+                    parts.push(Part::Tabstop {
+                        index: tabstop_index,
+                        default: None,
+                    });
+                    index = end;
+                    continue;
+                }
+            }
+
+            if chars[index + 1] == '{'
+                && let Some(end) = matching_brace(chars, index + 2)
+            {
+                let content = &chars[index + 2..end];
+                let digit_end = content
+                    .iter()
+                    .position(|character| !character.is_ascii_digit())
+                    .unwrap_or(content.len());
+                if digit_end > 0 {
+                    let id: String = content[..digit_end].iter().collect();
+                    if let Ok(tabstop_index) = id.parse::<u32>() {
+                        let remainder = &content[digit_end..];
+                        if remainder.is_empty() {
+                            parts.push(Part::Tabstop {
+                                index: tabstop_index,
+                                default: None,
+                            });
+                            index = end + 1;
+                            continue;
+                        }
+                        if remainder.first() == Some(&':') {
+                            parts.push(Part::Tabstop {
+                                index: tabstop_index,
+                                default: Some(parse(&remainder[1..])),
+                            });
+                            index = end + 1;
+                            continue;
+                        }
+                        if remainder.first() == Some(&'|') && remainder.last() == Some(&'|') {
+                            parts.push(Part::Tabstop {
+                                index: tabstop_index,
+                                default: Some(vec![Part::Text(first_choice(
+                                    &remainder[1..remainder.len() - 1],
+                                ))]),
+                            });
+                            index = end + 1;
+                            continue;
+                        }
+                    }
+                }
+
+                // Variables and transforms are intentionally left literal.
+                // Preserving an unsupported construct is safer than deleting
+                // server-authored text or applying only half a transform.
+                push_text(&mut parts, chars[index..=end].iter().collect::<String>());
+                index = end + 1;
+                continue;
+            }
+
+            // `$NAME`, an unmatched `${`, and other unsupported forms remain
+            // literal and are consumed normally on subsequent iterations.
+            push_text(&mut parts, "$".to_string());
+            index += 1;
+        }
+        parts
+    }
+
+    fn default_text(parts: &[Part]) -> String {
+        let mut output = String::new();
+        for part in parts {
+            match part {
+                Part::Text(text) => output.push_str(text),
+                Part::Tabstop { default, .. } => {
+                    if let Some(default) = default {
+                        output.push_str(&default_text(default));
+                    }
+                }
+            }
+        }
+        output
+    }
+
+    fn collect_defaults(parts: &[Part], defaults: &mut HashMap<u32, String>) {
+        for part in parts {
+            if let Part::Tabstop {
+                index,
+                default: Some(default),
+            } = part
+            {
+                defaults
+                    .entry(*index)
+                    .or_insert_with(|| default_text(default));
+                collect_defaults(default, defaults);
+            }
+        }
+    }
+
+    fn render(
+        parts: &[Part],
+        defaults: &HashMap<u32, String>,
+        rendered_defaults: &mut HashSet<u32>,
+        output: &mut String,
+        output_chars: &mut usize,
+        ranges: &mut HashMap<u32, Vec<(usize, usize)>>,
+    ) {
+        for part in parts {
+            match part {
+                Part::Text(text) => {
+                    output.push_str(text);
+                    *output_chars += text.chars().count();
+                }
+                Part::Tabstop { index, default } => {
+                    let start = *output_chars;
+                    if let Some(default) = default
+                        && rendered_defaults.insert(*index)
+                    {
+                        render(
+                            default,
+                            defaults,
+                            rendered_defaults,
+                            output,
+                            output_chars,
+                            ranges,
+                        );
+                    } else if let Some(default) = defaults.get(index) {
+                        output.push_str(default);
+                        *output_chars += default.chars().count();
+                    }
+                    ranges
+                        .entry(*index)
+                        .or_default()
+                        .push((start, *output_chars));
+                }
+            }
+        }
+    }
+
+    let chars: Vec<char> = snippet.chars().collect();
+    let parts = parse(&chars);
+    let mut defaults = HashMap::new();
+    collect_defaults(&parts, &mut defaults);
+    let mut text = String::new();
+    let mut text_chars = 0usize;
+    let mut ranges = HashMap::new();
+    render(
+        &parts,
+        &defaults,
+        &mut HashSet::new(),
+        &mut text,
+        &mut text_chars,
+        &mut ranges,
+    );
+    ranges
+        .entry(0)
+        .or_insert_with(|| vec![(text_chars, text_chars)]);
+
+    let mut tabstops = ranges
+        .into_iter()
+        .map(|(index, mut ranges)| {
+            ranges.sort_unstable();
+            ranges.dedup();
+            LspSnippetTabstop { index, ranges }
+        })
+        .collect::<Vec<_>>();
+    tabstops.sort_by_key(|tabstop| {
+        if tabstop.index == 0 {
+            (1, 0)
+        } else {
+            (0, tabstop.index)
+        }
+    });
+    let cursor_char_offset = tabstops
+        .iter()
+        .find(|tabstop| tabstop.index == 0)
+        .and_then(|tabstop| tabstop.ranges.first())
+        .map_or(text_chars, |(start, _)| *start);
+
+    ExpandedLspSnippet {
+        text,
+        cursor_char_offset,
+        tabstops,
+    }
+}
+
+fn normalize_lsp_snippet_input(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn is_markdown_file(editor: &Editor, path: &Path) -> bool {
@@ -3466,12 +4985,16 @@ fn path_is_within_project_root(project_root: &Path, file_path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::lsp_types::{
+        LspDocumentChange, LspTextDocumentEdit, LspTextEdit, LspVersionedTextDocumentIdentifier,
+        LspWorkspaceEdit,
+    };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use crossterm::style::Color;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -3482,6 +5005,48 @@ mod tests {
 
     struct WorkingDirGuard {
         original: PathBuf,
+    }
+
+    struct DismissAwareLateCompletionPlugin {
+        pending: Option<(LspCompletionContext, Vec<LspCompletionItem>)>,
+        closed_contexts: Arc<Mutex<Vec<LspCompletionContext>>>,
+    }
+
+    impl crate::plugin::types::Plugin for DismissAwareLateCompletionPlugin {
+        fn id(&self) -> &str {
+            "dismiss-aware-late-completion"
+        }
+
+        fn commands(&self) -> &[crate::plugin::types::PluginCommandSpec] {
+            &[]
+        }
+
+        fn on_command(&mut self, _command_id: &str, _ctx: &PluginContext) -> Vec<PluginOutput> {
+            Vec::new()
+        }
+
+        fn on_event(&mut self, event: &PluginEvent, _ctx: &PluginContext) -> Vec<PluginOutput> {
+            let PluginEvent::LspCompletionClosed { context } = event else {
+                return Vec::new();
+            };
+            self.closed_contexts.lock().unwrap().push(context.clone());
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|(pending_context, _)| pending_context == context)
+            {
+                self.pending = None;
+            }
+            Vec::new()
+        }
+
+        fn poll(&mut self, _ctx: &PluginContext) -> Vec<PluginOutput> {
+            self.pending
+                .take()
+                .map(|(context, items)| PluginOutput::ShowLspCompletions { context, items })
+                .into_iter()
+                .collect()
+        }
     }
 
     impl WorkingDirGuard {
@@ -4675,6 +6240,39 @@ mod tests {
     }
 
     #[test]
+    fn plugin_output_opens_diagnostics_picker_with_message_preview() {
+        let temp = tempdir().expect("temp dir");
+        fs::create_dir(temp.path().join(".git")).expect("git dir");
+        let file = temp.path().join("main.ts");
+        fs::write(&file, "const broken = value;\n").expect("write file");
+        let mut config = Config::default();
+        config.plugins.enabled.clear();
+        let mut app = App::new(Editor::new(), config, Some(temp.path()));
+
+        app.apply_plugin_outputs(vec![PluginOutput::OpenLspDiagnosticsPicker {
+            caller_label: "LSP: Document Diagnostics".to_string(),
+            diagnostics: vec![LspDiagnosticPickerEntry {
+                path: file,
+                line: 0,
+                character_utf16: 6,
+                label: "main.ts:1:7 error: broken".to_string(),
+                detail_lines: vec![
+                    "error: typescript[1005]: broken".to_string(),
+                    "related: lib.ts:1:1: declared here".to_string(),
+                ],
+            }],
+        }]);
+
+        let palette = app.compositor.palette_mut().expect("diagnostics picker");
+        assert_eq!(
+            palette.mode,
+            crate::ui::overlays::palette::PaletteMode::ReferencePicker
+        );
+        assert_eq!(palette.candidates.len(), 1);
+        assert!(palette.candidates[0].label.contains("error: broken"));
+    }
+
+    #[test]
     fn symbol_index_goto_definition_opens_picker_ranked_by_proximity() {
         let temp = tempdir().expect("temp dir");
         fs::create_dir(temp.path().join(".git")).expect("git dir");
@@ -5081,6 +6679,182 @@ mod tests {
     }
 
     #[test]
+    fn format_before_save_applies_edit_then_writes_once() {
+        let temp = tempdir().unwrap();
+        fs::create_dir(temp.path().join(".git")).unwrap();
+        let path = temp.path().join("main.ts");
+        fs::write(&path, "ugly\n").unwrap();
+        let mut config = Config::default();
+        config.plugins.enabled.clear();
+        let editor = Editor::open(&path.to_string_lossy());
+        let mut app = App::new(editor, config, Some(&path));
+        let document = app.editor.active_buffer();
+        let context = crate::core::lsp_types::LspRequestContext::document(
+            crate::command::lsp::path_to_file_uri(document.file_path.as_ref().unwrap()).unwrap(),
+            document.version,
+        );
+        app.pending_lsp_save = Some(PendingLspSave {
+            document_id: document.id,
+            path: document.file_path.clone().unwrap(),
+            context: context.clone(),
+        });
+        let edit = crate::core::lsp_types::LspWorkspaceEdit {
+            document_changes: vec![crate::core::lsp_types::LspDocumentChange::TextDocumentEdit(
+                crate::core::lsp_types::LspTextDocumentEdit {
+                    text_document: crate::core::lsp_types::LspVersionedTextDocumentIdentifier {
+                        uri: context.uri.clone().unwrap(),
+                        version: None,
+                        editor_generation: None,
+                    },
+                    edits: vec![crate::core::lsp_types::LspTextEdit {
+                        range: LspRange {
+                            start: crate::core::lsp_types::LspPosition {
+                                line: 0,
+                                character_utf16: 0,
+                            },
+                            end: crate::core::lsp_types::LspPosition {
+                                line: 0,
+                                character_utf16: 4,
+                            },
+                        },
+                        new_text: "pretty".to_string(),
+                    }],
+                },
+            )],
+        };
+        app.finish_lsp_format_before_save(context.clone(), Some(edit.clone()), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "pretty\n");
+        assert!(!app.editor.active_buffer().dirty);
+
+        fs::write(&path, "sentinel\n").unwrap();
+        app.finish_lsp_format_before_save(context, Some(edit), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "sentinel\n");
+    }
+
+    #[test]
+    fn format_before_save_failure_still_writes_unformatted_buffer() {
+        let temp = tempdir().unwrap();
+        fs::create_dir(temp.path().join(".git")).unwrap();
+        let path = temp.path().join("main.ts");
+        fs::write(&path, "disk\n").unwrap();
+        let mut config = Config::default();
+        config.plugins.enabled.clear();
+        let mut editor = Editor::open(&path.to_string_lossy());
+        editor.active_buffer_mut().insert_text_at(0, "memory ");
+        let mut app = App::new(editor, config, Some(&path));
+        let document = app.editor.active_buffer();
+        let context = crate::core::lsp_types::LspRequestContext::document(
+            crate::command::lsp::path_to_file_uri(document.file_path.as_ref().unwrap()).unwrap(),
+            document.version,
+        );
+        app.pending_lsp_save = Some(PendingLspSave {
+            document_id: document.id,
+            path: document.file_path.clone().unwrap(),
+            context: context.clone(),
+        });
+        app.finish_lsp_format_before_save(context, None, Some("timed out".to_string()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "memory disk\n");
+        assert!(!app.editor.active_buffer().dirty);
+        assert!(app.editor.message.as_deref().unwrap().contains("timed out"));
+    }
+
+    #[test]
+    fn project_root_change_cancels_format_before_save_and_ignores_late_output() {
+        let temp = tempdir().unwrap();
+        let repo_a = temp.path().join("repo_a");
+        let repo_b = temp.path().join("repo_b");
+        fs::create_dir_all(repo_a.join(".git")).unwrap();
+        fs::create_dir_all(repo_b.join(".git")).unwrap();
+        let path = repo_a.join("main.ts");
+        fs::write(&path, "disk\n").unwrap();
+        let mut config = Config::default();
+        config.plugins.enabled.clear();
+        let mut editor = Editor::open(&path.to_string_lossy());
+        editor.active_buffer_mut().insert_text_at(0, "memory ");
+        let mut app = App::new(editor, config, Some(&path));
+        let document = app.editor.active_buffer();
+        let context = crate::core::lsp_types::LspRequestContext::document(
+            crate::command::lsp::path_to_file_uri(document.file_path.as_ref().unwrap()).unwrap(),
+            document.version,
+        );
+        app.pending_lsp_save = Some(PendingLspSave {
+            document_id: document.id,
+            path: document.file_path.clone().unwrap(),
+            context: context.clone(),
+        });
+
+        app.apply_project_root_change(fs::canonicalize(&repo_b).unwrap());
+        assert!(app.pending_lsp_save.is_none());
+        app.finish_lsp_format_before_save(context, None, None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "disk\n");
+        assert!(app.editor.active_buffer().dirty);
+    }
+
+    #[test]
+    fn normal_quit_waits_for_format_before_save_but_force_quit_does_not() {
+        let temp = tempdir().unwrap();
+        fs::create_dir(temp.path().join(".git")).unwrap();
+        let path = temp.path().join("main.ts");
+        fs::write(&path, "disk\n").unwrap();
+        let mut config = Config::default();
+        config.plugins.enabled.clear();
+        let mut editor = Editor::open(&path.to_string_lossy());
+        editor.active_buffer_mut().insert_text_at(0, "memory ");
+        let mut app = App::new(editor, config, Some(&path));
+        let document = app.editor.active_buffer();
+        let context = crate::core::lsp_types::LspRequestContext::document(
+            crate::command::lsp::path_to_file_uri(document.file_path.as_ref().unwrap()).unwrap(),
+            document.version,
+        );
+        app.pending_lsp_save = Some(PendingLspSave {
+            document_id: document.id,
+            path: document.file_path.clone().unwrap(),
+            context: context.clone(),
+        });
+
+        assert!(!app.dispatch(Action::App(AppAction::Lifecycle(LifecycleAction::Quit,))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "disk\n");
+        assert_eq!(
+            app.editor.message.as_deref(),
+            Some("Format/save pending; wait or force quit")
+        );
+
+        app.finish_lsp_format_before_save(context, None, Some("timed out".to_string()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "memory disk\n");
+        assert!(app.dispatch(Action::App(AppAction::Lifecycle(
+            LifecycleAction::ForceQuit,
+        ))));
+    }
+
+    #[test]
+    fn normal_quit_refuses_dirty_inactive_workspace_edit_buffer() {
+        let temp = tempdir().unwrap();
+        fs::create_dir(temp.path().join(".git")).unwrap();
+        let active_path = temp.path().join("active.ts");
+        let edited_path = temp.path().join("workspace-edit.ts");
+        fs::write(&active_path, "clean\n").unwrap();
+        fs::write(&edited_path, "before\n").unwrap();
+        let mut config = Config::default();
+        config.plugins.enabled.clear();
+        let mut editor = Editor::open(&active_path.to_string_lossy());
+        let edited_id = editor.ensure_file_buffer(&edited_path);
+        editor
+            .buffer_by_id_mut(edited_id)
+            .unwrap()
+            .insert_text_at(0, "changed ");
+        let mut app = App::new(editor, config, Some(&active_path));
+
+        assert!(!app.dispatch(Action::App(AppAction::Lifecycle(LifecycleAction::Quit,))));
+        let message = app.editor.message.as_deref().unwrap();
+        assert!(message.contains("1 unsaved buffer"));
+        assert!(message.contains("workspace-edit.ts"));
+        assert_eq!(fs::read_to_string(&edited_path).unwrap(), "before\n");
+        assert!(app.dispatch(Action::App(AppAction::Lifecycle(
+            LifecycleAction::ForceQuit,
+        ))));
+    }
+
+    #[test]
     fn change_project_root_updates_root_scoped_state_and_closes_explorers() {
         let temp = tempdir().unwrap();
         let repo_a = temp.path().join("repo_a");
@@ -5385,6 +7159,58 @@ mod tests {
     }
 
     #[test]
+    fn markdown_link_completion_is_a_language_scoped_fallback() {
+        let temp = tempdir().unwrap();
+        let guide = temp.path().join("guide.md");
+        fs::write(&guide, "# Guide\n").unwrap();
+
+        let make_app = |extension: &str| {
+            let path = temp.path().join(format!("note.{extension}"));
+            fs::write(&path, "[x](gui").unwrap();
+            let mut editor = Editor::open(&path.to_string_lossy());
+            editor.mode = mode::Mode::Insert;
+            let end = editor.active_buffer().rope.len_chars();
+            editor.active_buffer_mut().set_cursor(end);
+            let mut config = Config::default();
+            config.plugins.enabled.clear();
+            let mut app = App::new(editor, config, Some(temp.path()));
+            app.file_list = vec!["guide.md".to_string()];
+            app.refresh_markdown_link_hover();
+            app
+        };
+
+        let registry = CommandRegistry::new();
+        let lang_registry = crate::syntax::language::LanguageRegistry::new();
+        let config = Config::default();
+        let key_state = KeyState::Normal;
+        let mut markdown = make_app("md");
+        assert!(matches!(
+            markdown.compositor.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &registry,
+                &lang_registry,
+                &config,
+                &key_state,
+            ),
+            EventResult::Action(Action::App(AppAction::Integration(
+                IntegrationAction::ApplyMarkdownLinkCompletion { .. }
+            )))
+        ));
+
+        let mut typescript = make_app("ts");
+        assert!(matches!(
+            typescript.compositor.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &registry,
+                &lang_registry,
+                &config,
+                &key_state,
+            ),
+            EventResult::Ignored
+        ));
+    }
+
+    #[test]
     fn apply_markdown_link_completion_replaces_only_path_fragment_and_keeps_insert_mode() {
         let temp = tempdir().unwrap();
         let doc_path = temp.path().join("note.md");
@@ -5410,6 +7236,785 @@ mod tests {
             app.editor.active_buffer().cursors[0],
             "[x](345.md".chars().count()
         );
+    }
+
+    fn completion_item(insert_text: &str) -> LspCompletionItem {
+        LspCompletionItem {
+            label: insert_text.to_string(),
+            insert_text: Some(insert_text.to_string()),
+            ..LspCompletionItem::default()
+        }
+    }
+
+    fn completion_context(app: &mut App) -> LspCompletionContext {
+        let document = app.editor.active_buffer_mut();
+        if document.file_path.is_none() {
+            // An unknown extension keeps the LSP plugin inert while giving the
+            // integration action a real, comparable document URI.
+            document.file_path = Some(PathBuf::from("/tmp/gargo-completion-test.unknown"));
+        }
+        let (line, character_utf16) = document.cursor_position_utf16();
+        LspCompletionContext {
+            uri: crate::command::lsp::path_to_file_uri(
+                document.file_path.as_deref().expect("completion test path"),
+            )
+            .expect("completion test URI"),
+            generation: document.version,
+            line,
+            character_utf16,
+        }
+    }
+
+    #[test]
+    fn modal_palette_notifies_plugin_and_late_completion_stays_closed() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("main.ts");
+        fs::write(&path, "ans").unwrap();
+        let mut editor = Editor::open(&path.to_string_lossy());
+        editor.mode = mode::Mode::Insert;
+        editor.active_buffer_mut().set_cursor(3);
+        let mut config = Config::default();
+        config.plugins.enabled.clear();
+        let mut app = App::new(editor, config, Some(temp.path()));
+        let context = completion_context(&mut app);
+        let item = completion_item("answer");
+        let closed_contexts = Arc::new(Mutex::new(Vec::new()));
+        app.plugin_host = PluginHost::new(vec![Box::new(DismissAwareLateCompletionPlugin {
+            pending: Some((context.clone(), vec![item.clone()])),
+            closed_contexts: Arc::clone(&closed_contexts),
+        })]);
+
+        app.apply_plugin_outputs(vec![PluginOutput::ShowLspCompletions {
+            context: context.clone(),
+            items: vec![item],
+        }]);
+        assert!(app.compositor.is_lsp_completion_active());
+
+        app.push_palette(Palette::new_symbol_picker(Vec::new()));
+        assert!(!app.compositor.is_lsp_completion_active());
+        assert_eq!(closed_contexts.lock().unwrap().as_slice(), &[context]);
+
+        app.compositor.pop_palette();
+        app.poll_plugins();
+        assert!(
+            !app.compositor.is_lsp_completion_active(),
+            "a completion delivered after the modal palette closes must stay hidden"
+        );
+    }
+
+    fn lsp_range(
+        start_line: usize,
+        start_utf16: usize,
+        end_line: usize,
+        end_utf16: usize,
+    ) -> LspRange {
+        LspRange {
+            start: crate::core::lsp_types::LspPosition {
+                line: start_line,
+                character_utf16: start_utf16,
+            },
+            end: crate::core::lsp_types::LspPosition {
+                line: end_line,
+                character_utf16: end_utf16,
+            },
+        }
+    }
+
+    fn workspace_text_document_edit(
+        path: &Path,
+        version: Option<i64>,
+        edits: Vec<LspTextEdit>,
+    ) -> LspWorkspaceEdit {
+        LspWorkspaceEdit {
+            document_changes: vec![LspDocumentChange::TextDocumentEdit(LspTextDocumentEdit {
+                text_document: LspVersionedTextDocumentIdentifier {
+                    uri: crate::command::lsp::path_to_file_uri(path).unwrap(),
+                    version,
+                    editor_generation: None,
+                },
+                edits,
+            })],
+        }
+    }
+
+    #[test]
+    fn workspace_edit_applies_descending_utf16_edits_as_one_undo_step() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("main.ts");
+        let original = "a😀old\nsecond old\n";
+        fs::write(&path, original).unwrap();
+        let mut editor = Editor::open(&path.to_string_lossy());
+        let doc_id = editor.active_buffer().id;
+        let edit = workspace_text_document_edit(
+            &path,
+            None,
+            vec![
+                LspTextEdit {
+                    // `a` is one UTF-16 unit and 😀 is two, so `old` is 3..6.
+                    range: lsp_range(0, 3, 0, 6),
+                    new_text: "new".to_string(),
+                },
+                LspTextEdit {
+                    range: lsp_range(1, 7, 1, 10),
+                    new_text: "updated".to_string(),
+                },
+            ],
+        );
+
+        let changed = apply_lsp_workspace_edit_to_editor(&mut editor, temp.path(), &edit).unwrap();
+        assert_eq!(changed, [doc_id]);
+        assert_eq!(
+            editor.active_buffer().rope.to_string(),
+            "a😀new\nsecond updated\n"
+        );
+        assert!(editor.active_buffer().dirty);
+        assert!(editor.active_buffer_mut().undo());
+        assert_eq!(editor.active_buffer().rope.to_string(), original);
+        assert!(
+            !editor.active_buffer_mut().undo(),
+            "edits must share one undo step"
+        );
+    }
+
+    #[test]
+    fn workspace_edit_loads_unopened_file_as_dirty_buffer_without_writing_disk() {
+        let temp = tempdir().unwrap();
+        let active = temp.path().join("active.ts");
+        let target = temp.path().join("target.ts");
+        fs::write(&active, "active\n").unwrap();
+        fs::write(&target, "old\n").unwrap();
+        let mut editor = Editor::open(&active.to_string_lossy());
+        let edit = workspace_text_document_edit(
+            &target,
+            None,
+            vec![LspTextEdit {
+                range: lsp_range(0, 0, 0, 3),
+                new_text: "new".to_string(),
+            }],
+        );
+
+        let changed = apply_lsp_workspace_edit_to_editor(&mut editor, temp.path(), &edit).unwrap();
+        assert_eq!(changed.len(), 1);
+        let target_buffer = editor
+            .buffer_by_path(&target)
+            .expect("loaded target buffer");
+        assert_eq!(target_buffer.rope.to_string(), "new\n");
+        assert!(target_buffer.dirty);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old\n");
+        assert_eq!(
+            editor.active_buffer().file_path.as_deref(),
+            Some(active.as_path())
+        );
+    }
+
+    #[test]
+    fn workspace_edit_rejects_overlap_and_unverifiable_version_without_mutation() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("main.ts");
+        fs::write(&path, "abcdef\n").unwrap();
+        let mut editor = Editor::open(&path.to_string_lossy());
+        let overlap = workspace_text_document_edit(
+            &path,
+            None,
+            vec![
+                LspTextEdit {
+                    range: lsp_range(0, 0, 0, 3),
+                    new_text: "x".to_string(),
+                },
+                LspTextEdit {
+                    range: lsp_range(0, 2, 0, 5),
+                    new_text: "y".to_string(),
+                },
+            ],
+        );
+        let error = apply_lsp_workspace_edit_to_editor(&mut editor, temp.path(), &overlap)
+            .expect_err("overlap must fail");
+        assert!(error.contains("overlapping"));
+        assert_eq!(editor.active_buffer().rope.to_string(), "abcdef\n");
+
+        let versioned = workspace_text_document_edit(
+            &path,
+            Some(editor.active_buffer().version as i64 + 1),
+            vec![LspTextEdit {
+                range: lsp_range(0, 0, 0, 1),
+                new_text: "z".to_string(),
+            }],
+        );
+        let error = apply_lsp_workspace_edit_to_editor(&mut editor, temp.path(), &versioned)
+            .expect_err("an unverifiable wire version must fail safely");
+        assert!(error.contains("versioned workspace edit cannot be safely validated"));
+        assert_eq!(editor.active_buffer().rope.to_string(), "abcdef\n");
+    }
+
+    #[test]
+    fn workspace_edit_accepts_mapped_wire_version_and_rejects_stale_generation_atomically() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("main.ts");
+        fs::write(&path, "old\n").unwrap();
+        let mut editor = Editor::open(&path.to_string_lossy());
+        let generation = editor.active_buffer().version;
+        let mut edit = workspace_text_document_edit(
+            &path,
+            Some(41),
+            vec![LspTextEdit {
+                range: lsp_range(0, 0, 0, 3),
+                new_text: "new".to_string(),
+            }],
+        );
+        let LspDocumentChange::TextDocumentEdit(document_edit) = &mut edit.document_changes[0]
+        else {
+            unreachable!();
+        };
+        document_edit.text_document.editor_generation = Some(generation);
+        apply_lsp_workspace_edit_to_editor(&mut editor, temp.path(), &edit).unwrap();
+        assert_eq!(editor.active_buffer().rope.to_string(), "new\n");
+
+        let before = editor.active_buffer().rope.to_string();
+        let error = apply_lsp_workspace_edit_to_editor(&mut editor, temp.path(), &edit)
+            .expect_err("the same edit must become stale after the first mutation");
+        assert!(error.contains("stale"));
+        assert_eq!(editor.active_buffer().rope.to_string(), before);
+    }
+
+    #[test]
+    fn workspace_edit_rejects_invalid_utf16_outside_targets_and_resource_ops() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("main.ts");
+        let outside = temp.path().join("outside.ts");
+        fs::write(&path, "😀x\n").unwrap();
+        fs::write(&outside, "outside\n").unwrap();
+        let mut editor = Editor::open(&path.to_string_lossy());
+
+        let invalid_utf16 = workspace_text_document_edit(
+            &path,
+            None,
+            vec![LspTextEdit {
+                // UTF-16 column 1 bisects the surrogate pair for 😀.
+                range: lsp_range(0, 1, 0, 2),
+                new_text: "bad".to_string(),
+            }],
+        );
+        let error = apply_lsp_workspace_edit_to_editor(&mut editor, &root, &invalid_utf16)
+            .expect_err("split surrogate must fail");
+        assert!(error.contains("invalid UTF-16"));
+
+        let outside_edit = workspace_text_document_edit(
+            &outside,
+            None,
+            vec![LspTextEdit {
+                range: lsp_range(0, 0, 0, 1),
+                new_text: "x".to_string(),
+            }],
+        );
+        let error = apply_lsp_workspace_edit_to_editor(&mut editor, &root, &outside_edit)
+            .expect_err("outside edit must fail");
+        assert!(error.contains("outside the workspace"));
+
+        let create = LspWorkspaceEdit {
+            document_changes: vec![LspDocumentChange::CreateFile {
+                uri: crate::command::lsp::path_to_file_uri(&root.join("created.ts")).unwrap(),
+            }],
+        };
+        let error = apply_lsp_workspace_edit_to_editor(&mut editor, &root, &create)
+            .expect_err("resource create must fail");
+        assert!(error.contains("resource create is not supported"));
+        assert!(!root.join("created.ts").exists());
+        assert_eq!(editor.active_buffer().rope.to_string(), "😀x\n");
+    }
+
+    #[test]
+    fn apply_lsp_completion_replaces_the_default_word_range() {
+        let mut app = test_app_with_text("hel");
+        app.editor.active_buffer_mut().set_cursor(3);
+        let context = completion_context(&mut app);
+
+        app.dispatch(Action::App(AppAction::Integration(
+            IntegrationAction::ApplyLspCompletion {
+                context,
+                item: Box::new(completion_item("hello")),
+            },
+        )));
+
+        assert_eq!(app.editor.active_buffer().rope.to_string(), "hello");
+        assert_eq!(app.editor.active_buffer().cursor(), 5);
+    }
+
+    #[test]
+    fn lsp_completion_accept_rejects_changed_cursor_context() {
+        let mut app = test_app_with_text("hel");
+        app.editor.active_buffer_mut().set_cursor(3);
+        let context = completion_context(&mut app);
+
+        app.apply_plugin_outputs(vec![PluginOutput::ShowLspCompletions {
+            context: context.clone(),
+            items: vec![completion_item("hello")],
+        }]);
+        assert!(app.compositor.is_lsp_completion_active());
+
+        // Cursor movement does not increment the document version, so the
+        // acceptance path must independently validate the UTF-16 position.
+        app.editor.active_buffer_mut().set_cursor(2);
+        app.dispatch(Action::App(AppAction::Integration(
+            IntegrationAction::ApplyLspCompletion {
+                context,
+                item: Box::new(completion_item("hello")),
+            },
+        )));
+
+        assert_eq!(app.editor.active_buffer().rope.to_string(), "hel");
+        assert_eq!(app.editor.active_buffer().cursor(), 2);
+        assert_eq!(
+            app.editor.message.as_deref(),
+            Some("Discarded stale LSP completion")
+        );
+        assert!(!app.compositor.is_lsp_completion_active());
+    }
+
+    #[test]
+    fn lsp_documentation_outputs_are_uri_and_generation_gated() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("main.rs");
+        fs::write(&path, "fn main() {}\n").unwrap();
+        let editor = Editor::open(&path.to_string_lossy());
+        let mut config = Config::default();
+        config.plugins.enabled.clear();
+        let mut app = App::new(editor, config, Some(temp.path()));
+        let uri = crate::command::lsp::path_to_file_uri(&path).unwrap();
+        let generation = app.editor.active_buffer().version;
+
+        app.apply_plugin_outputs(vec![PluginOutput::ShowLspHover {
+            uri: uri.clone(),
+            generation: generation + 1,
+            contents: "stale".into(),
+        }]);
+        assert!(!app.compositor.is_lsp_documentation_active());
+
+        app.apply_plugin_outputs(vec![PluginOutput::ShowLspHover {
+            uri,
+            generation,
+            contents: "current".into(),
+        }]);
+        assert!(app.compositor.is_lsp_documentation_active());
+
+        app.emit_plugin_event(PluginEvent::BufferChanged {
+            doc_id: app.editor.active_buffer().id,
+        });
+        assert!(!app.compositor.is_lsp_documentation_active());
+    }
+
+    #[test]
+    fn lsp_inlay_hints_are_uri_and_generation_gated_and_clearable() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("main.ts");
+        fs::write(&path, "const value = answer;\n").unwrap();
+        let editor = Editor::open(&path.to_string_lossy());
+        let mut config = Config::default();
+        config.plugins.enabled.clear();
+        let mut app = App::new(editor, config, Some(temp.path()));
+        let uri = crate::command::lsp::path_to_file_uri(&path).unwrap();
+        let generation = app.editor.active_buffer().version;
+        let hint = crate::core::lsp_types::LspInlayHint {
+            position: crate::core::lsp_types::LspPosition {
+                line: 0,
+                character_utf16: 11,
+            },
+            label: ": number".to_string(),
+            kind: Some(1),
+            tooltip: None,
+            padding_left: true,
+            padding_right: false,
+        };
+
+        app.apply_plugin_outputs(vec![PluginOutput::SetLspInlayHints {
+            uri: uri.clone(),
+            generation: generation + 1,
+            hints: vec![hint.clone()],
+        }]);
+        assert!(app.editor.active_buffer().lsp_inlay_hints.is_empty());
+
+        app.apply_plugin_outputs(vec![PluginOutput::SetLspInlayHints {
+            uri: uri.clone(),
+            generation,
+            hints: vec![hint],
+        }]);
+        assert_eq!(app.editor.active_buffer().lsp_inlay_hints.len(), 1);
+
+        app.apply_plugin_outputs(vec![PluginOutput::ClearLspInlayHints { uri }]);
+        assert!(app.editor.active_buffer().lsp_inlay_hints.is_empty());
+    }
+
+    #[test]
+    fn lsp_document_highlights_are_uri_generation_position_gated_and_clearable() {
+        use crate::core::lsp_types::{
+            LspDocumentHighlight, LspDocumentHighlightKind, LspRequestContext,
+        };
+
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("main.ts");
+        fs::write(&path, "const value = value;\n").unwrap();
+        let editor = Editor::open(&path.to_string_lossy());
+        let mut config = Config::default();
+        config.plugins.enabled.clear();
+        let mut app = App::new(editor, config, Some(temp.path()));
+        let uri = crate::command::lsp::path_to_file_uri(&path).unwrap();
+        let generation = app.editor.active_buffer().version;
+        let highlight = LspDocumentHighlight {
+            range: lsp_range(0, 6, 0, 11),
+            kind: LspDocumentHighlightKind::Read,
+        };
+
+        app.apply_plugin_outputs(vec![PluginOutput::SetLspDocumentHighlights {
+            context: LspRequestContext::document_position(uri.clone(), generation + 1, 0, 0),
+            highlights: vec![highlight],
+        }]);
+        assert!(
+            app.editor
+                .active_buffer()
+                .lsp_document_highlights
+                .is_empty()
+        );
+
+        app.apply_plugin_outputs(vec![PluginOutput::SetLspDocumentHighlights {
+            context: LspRequestContext::document_position(uri.clone(), generation, 0, 1),
+            highlights: vec![highlight],
+        }]);
+        assert!(
+            app.editor
+                .active_buffer()
+                .lsp_document_highlights
+                .is_empty()
+        );
+
+        app.apply_plugin_outputs(vec![PluginOutput::SetLspDocumentHighlights {
+            context: LspRequestContext::document_position(uri.clone(), generation, 0, 0),
+            highlights: vec![highlight],
+        }]);
+        assert_eq!(
+            app.editor.active_buffer().lsp_document_highlights,
+            [highlight]
+        );
+
+        app.apply_plugin_outputs(vec![PluginOutput::ClearLspDocumentHighlights { uri }]);
+        assert!(
+            app.editor
+                .active_buffer()
+                .lsp_document_highlights
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn signature_help_survives_argument_typing_and_closes_after_call() {
+        use crate::core::lsp_types::{LspSignatureHelp, LspSignatureInformation};
+
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("main.rs");
+        fs::write(&path, "call(").unwrap();
+        let editor = Editor::open(&path.to_string_lossy());
+        let mut config = Config::default();
+        config.plugins.enabled.clear();
+        let mut app = App::new(editor, config, Some(temp.path()));
+        let uri = crate::command::lsp::path_to_file_uri(&path).unwrap();
+        let generation = app.editor.active_buffer().version;
+
+        app.apply_plugin_outputs(vec![PluginOutput::ShowLspSignatureHelp {
+            uri,
+            generation,
+            signature_help: LspSignatureHelp {
+                signatures: vec![LspSignatureInformation {
+                    label: "call(value)".to_string(),
+                    documentation: None,
+                    parameters: Vec::new(),
+                    active_parameter: Some(0),
+                }],
+                active_signature: Some(0),
+                active_parameter: Some(0),
+            },
+        }]);
+        assert!(app.compositor.is_lsp_documentation_active());
+
+        app.editor.active_buffer_mut().insert_char('x');
+        app.emit_plugin_event(PluginEvent::BufferChanged {
+            doc_id: app.editor.active_buffer().id,
+        });
+        assert!(app.compositor.is_lsp_documentation_active());
+
+        app.editor.active_buffer_mut().insert_char(')');
+        app.emit_plugin_event(PluginEvent::BufferChanged {
+            doc_id: app.editor.active_buffer().id,
+        });
+        assert!(!app.compositor.is_lsp_documentation_active());
+    }
+
+    #[test]
+    fn apply_lsp_completion_replaces_the_word_suffix_after_cursor() {
+        let mut app = test_app_with_text("priold");
+        app.editor.active_buffer_mut().set_cursor(3);
+        let context = completion_context(&mut app);
+
+        app.dispatch(Action::App(AppAction::Integration(
+            IntegrationAction::ApplyLspCompletion {
+                context,
+                item: Box::new(completion_item("println")),
+            },
+        )));
+
+        assert_eq!(app.editor.active_buffer().rope.to_string(), "println");
+        assert_eq!(app.editor.active_buffer().cursor(), 7);
+    }
+
+    #[test]
+    fn apply_lsp_completion_text_edit_converts_utf16_after_non_bmp_character() {
+        let mut app = test_app_with_text("a😀pri tail");
+        let mut item = completion_item("ignored fallback");
+        item.text_edit = Some(crate::core::lsp_types::LspTextEdit {
+            // `a` is one UTF-16 unit and 😀 is two, so `pri` spans 3..6.
+            range: lsp_range(0, 3, 0, 6),
+            new_text: "print".to_string(),
+        });
+        let context = completion_context(&mut app);
+
+        app.dispatch(Action::App(AppAction::Integration(
+            IntegrationAction::ApplyLspCompletion {
+                context,
+                item: Box::new(item),
+            },
+        )));
+
+        assert_eq!(app.editor.active_buffer().rope.to_string(), "a😀print tail");
+        assert_eq!(
+            app.editor.active_buffer().cursor(),
+            "a😀print".chars().count()
+        );
+    }
+
+    #[test]
+    fn apply_lsp_completion_groups_primary_and_additional_text_edits() {
+        let mut app = test_app_with_text("use old;\nfn main() { pri }\n");
+        let mut item = completion_item("ignored fallback");
+        item.text_edit = Some(crate::core::lsp_types::LspTextEdit {
+            range: lsp_range(1, 12, 1, 15),
+            new_text: "print".to_string(),
+        });
+        item.additional_text_edits = vec![crate::core::lsp_types::LspTextEdit {
+            range: lsp_range(0, 4, 0, 7),
+            new_text: "new".to_string(),
+        }];
+        let context = completion_context(&mut app);
+
+        app.dispatch(Action::App(AppAction::Integration(
+            IntegrationAction::ApplyLspCompletion {
+                context,
+                item: Box::new(item),
+            },
+        )));
+
+        assert_eq!(
+            app.editor.active_buffer().rope.to_string(),
+            "use new;\nfn main() { print }\n"
+        );
+        assert!(app.editor.active_buffer_mut().undo());
+        assert_eq!(
+            app.editor.active_buffer().rope.to_string(),
+            "use old;\nfn main() { pri }\n"
+        );
+    }
+
+    #[test]
+    fn basic_lsp_snippet_expansion_uses_defaults_and_final_tabstop() {
+        let expanded = expand_lsp_snippet("fn ${1:name}(${2:arg}) {\n\t$0\n}");
+
+        assert_eq!(expanded.text, "fn name(arg) {\n\t\n}");
+        assert_eq!(
+            expanded.cursor_char_offset,
+            "fn name(arg) {\n\t".chars().count()
+        );
+        assert_eq!(
+            expanded
+                .tabstops
+                .iter()
+                .map(|tabstop| tabstop.index)
+                .collect::<Vec<_>>(),
+            [1, 2, 0]
+        );
+        assert_eq!(expanded.tabstops[0].ranges, [(3, 7)]);
+        assert_eq!(expanded.tabstops[1].ranges, [(8, 11)]);
+    }
+
+    #[test]
+    fn lsp_snippet_expansion_orders_tabstops_mirrors_defaults_and_degrades_safely() {
+        let expanded =
+            expand_lsp_snippet("${2:two} ${1|one,two|} $2 ${TM_FILENAME} ${1/one/ONE/} $0");
+
+        assert_eq!(expanded.text, "two one two ${TM_FILENAME} ${1/one/ONE/} ");
+        assert_eq!(
+            expanded
+                .tabstops
+                .iter()
+                .map(|tabstop| tabstop.index)
+                .collect::<Vec<_>>(),
+            [1, 2, 0]
+        );
+        assert_eq!(expanded.tabstops[0].ranges, [(4, 7)]);
+        assert_eq!(expanded.tabstops[1].ranges, [(0, 3), (8, 11)]);
+    }
+
+    #[test]
+    fn lsp_snippet_session_selects_navigates_and_updates_mirrors() {
+        let mut app = test_app_with_text("");
+        app.editor.mode = mode::Mode::Insert;
+        let context = completion_context(&mut app);
+        let mut item = completion_item("ignored");
+        item.insert_text = Some("${1:name} = $1; ${2:value}; $0".to_string());
+        item.insert_text_format = Some(2);
+
+        app.dispatch(Action::App(AppAction::Integration(
+            IntegrationAction::ApplyLspCompletion {
+                context,
+                item: Box::new(item),
+            },
+        )));
+
+        assert_eq!(
+            app.editor.active_buffer().rope.to_string(),
+            "name = name; value; "
+        );
+        assert_eq!(
+            app.editor.active_buffer().selection_text().as_deref(),
+            Some("name")
+        );
+        assert_eq!(
+            app.lsp_snippet_session
+                .as_ref()
+                .map(|session| session.tabstops[session.active].index),
+            Some(1)
+        );
+
+        app.dispatch(Action::Core(CoreAction::InsertText("key".to_string())));
+        assert_eq!(
+            app.editor.active_buffer().rope.to_string(),
+            "key = key; value; "
+        );
+        assert_eq!(app.editor.active_buffer().cursor(), 3);
+        app.dispatch(Action::Core(CoreAction::InsertChar('s')));
+        assert_eq!(
+            app.editor.active_buffer().rope.to_string(),
+            "keys = keys; value; "
+        );
+        app.dispatch(Action::Core(CoreAction::DeleteBackward));
+        assert_eq!(
+            app.editor.active_buffer().rope.to_string(),
+            "key = key; value; "
+        );
+
+        app.dispatch(Action::Core(CoreAction::InsertChar('\t')));
+        assert_eq!(
+            app.editor.active_buffer().selection_text().as_deref(),
+            Some("value")
+        );
+        app.dispatch(Action::Core(CoreAction::Dedent));
+        assert_eq!(
+            app.editor.active_buffer().selection_text().as_deref(),
+            Some("key")
+        );
+        app.dispatch(Action::Core(CoreAction::InsertChar('\t')));
+        app.dispatch(Action::Core(CoreAction::InsertChar('x')));
+        assert_eq!(
+            app.editor.active_buffer().rope.to_string(),
+            "key = key; x; "
+        );
+
+        app.dispatch(Action::Core(CoreAction::InsertChar('\t')));
+        assert!(app.lsp_snippet_session.is_none());
+        assert!(!app.editor.active_buffer().has_selection());
+        assert_eq!(
+            app.editor.active_buffer().cursor(),
+            app.editor.active_buffer().rope.len_chars()
+        );
+    }
+
+    #[test]
+    fn snippet_tab_navigation_wins_when_an_automatic_completion_popup_is_visible() {
+        let mut app = test_app_with_text("");
+        app.editor.mode = mode::Mode::Insert;
+        let context = completion_context(&mut app);
+        let mut snippet = completion_item("ignored");
+        snippet.insert_text = Some("${1:name} ${2:value} $0".to_string());
+        snippet.insert_text_format = Some(2);
+        app.dispatch(Action::App(AppAction::Integration(
+            IntegrationAction::ApplyLspCompletion {
+                context,
+                item: Box::new(snippet),
+            },
+        )));
+
+        let context = completion_context(&mut app);
+        app.apply_plugin_outputs(vec![PluginOutput::ShowLspCompletions {
+            context,
+            items: vec![completion_item("nextCandidate")],
+        }]);
+        assert!(app.compositor.is_lsp_completion_active());
+
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let event_result = app.compositor.handle_key_with_snippet_tabstops(
+            tab,
+            &app.registry,
+            &app.editor.language_registry,
+            &app.config,
+            &app.key_state,
+            app.lsp_snippet_session_is_current(),
+        );
+        assert!(matches!(event_result, EventResult::Ignored));
+        let action =
+            crate::input::keymap::resolve(tab, &mut app.key_state, &app.editor.mode, false);
+        app.dispatch(action);
+
+        assert_eq!(
+            app.lsp_snippet_session
+                .as_ref()
+                .map(|session| session.tabstops[session.active].index),
+            Some(2)
+        );
+        assert_eq!(
+            app.editor.active_buffer().selection_text().as_deref(),
+            Some("value")
+        );
+        assert!(!app.compositor.is_lsp_completion_active());
+    }
+
+    #[test]
+    fn lsp_snippet_session_cancels_on_movement_mode_and_buffer_changes() {
+        let make_session = |app: &mut App| {
+            app.editor.mode = mode::Mode::Insert;
+            let context = completion_context(app);
+            let mut item = completion_item("ignored");
+            item.insert_text = Some("${1:name} $0".to_string());
+            item.insert_text_format = Some(2);
+            app.dispatch(Action::App(AppAction::Integration(
+                IntegrationAction::ApplyLspCompletion {
+                    context,
+                    item: Box::new(item),
+                },
+            )));
+            assert!(app.lsp_snippet_session.is_some());
+        };
+
+        let mut app = test_app_with_text("");
+        make_session(&mut app);
+        app.dispatch(Action::Core(CoreAction::MoveRight));
+        assert!(app.lsp_snippet_session.is_none());
+
+        let mut app = test_app_with_text("");
+        make_session(&mut app);
+        app.dispatch(Action::Core(CoreAction::ChangeMode(mode::Mode::Normal)));
+        assert!(app.lsp_snippet_session.is_none());
+
+        let mut app = test_app_with_text("");
+        make_session(&mut app);
+        app.dispatch(Action::Core(CoreAction::NewBuffer));
+        assert!(app.lsp_snippet_session.is_none());
     }
 
     #[test]

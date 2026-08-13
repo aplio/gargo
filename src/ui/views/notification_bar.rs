@@ -35,7 +35,7 @@ impl Component for NotificationBar {
             let (truncated, _) = truncate_to_width(msg, cols);
             surface.put_str(0, notification_row, truncated, &style);
         } else if let Some(msg) = ctx.editor.active_line_diagnostic_message() {
-            let (truncated, _) = truncate_to_width(msg, cols);
+            let (truncated, _) = truncate_to_width(&msg, cols);
             surface.put_str(0, notification_row, truncated, &CellStyle::default());
         } else {
             let style = CellStyle::default();

@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 
+const WORKSPACE_MARKERS: [&str; 4] = [".git", ".svn", ".jj", ".helix"];
+
 /// Decides which entries the file tree and the file pickers may show.
 ///
 /// One predicate shared by the sidebar, the tree popup, the non-git walk and
@@ -74,16 +76,22 @@ impl FileFilter {
     }
 }
 
-/// Resolve a project root by probing `start` first, then falling back to CWD.
-/// Uses the first ancestor directory containing a `.git` marker (dir or file).
-/// If `start` is provided and no git root is found from that path, returns the
-/// provided directory (or file parent). If `start` is absent, falls back to CWD.
+/// Resolve the editor workspace root by probing `start` first, then falling
+/// back to CWD.
+///
+/// The first ancestor containing a Helix-compatible workspace marker wins. If
+/// an explicit directory has no marker, that directory remains the workspace.
+/// For an explicit file below CWD, CWD is the safe fallback boundary so
+/// language-specific root discovery can still find a package marker above the
+/// file's immediate parent. Files outside CWD retain their parent as the
+/// boundary rather than unexpectedly widening the workspace.
 pub fn find_project_root(start: Option<&Path>) -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     find_project_root_with_cwd(start, &cwd)
 }
 
 fn find_project_root_with_cwd(start: Option<&Path>, cwd: &Path) -> PathBuf {
+    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     if let Some(start_path) = start {
         let candidate = if start_path.is_absolute() {
             start_path.to_path_buf()
@@ -91,7 +99,8 @@ fn find_project_root_with_cwd(start: Option<&Path>, cwd: &Path) -> PathBuf {
             cwd.join(start_path)
         };
         let candidate = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-        let probe_dir = if candidate.is_dir() {
+        let is_explicit_directory = candidate.is_dir();
+        let probe_dir = if is_explicit_directory {
             candidate.clone()
         } else {
             candidate
@@ -100,24 +109,51 @@ fn find_project_root_with_cwd(start: Option<&Path>, cwd: &Path) -> PathBuf {
                 .unwrap_or(candidate.clone())
         };
 
-        if let Some(root) = find_git_root_from(&probe_dir) {
+        if let Some(root) = find_workspace_root_from(&probe_dir) {
             return root;
         }
 
-        return probe_dir;
+        if is_explicit_directory {
+            return probe_dir;
+        }
+
+        // CWD is an explicit, user-controlled workspace boundary. Reusing it
+        // for a descendant file lets the LSP root resolver walk from
+        // `src/main.ts` to `package.json` (or from Java sources to `pom.xml`)
+        // without granting an unrelated external file a broader workspace.
+        return if probe_dir.starts_with(&cwd) {
+            cwd
+        } else {
+            probe_dir
+        };
     }
 
-    if let Some(root) = find_git_root_from(cwd) {
+    if let Some(root) = find_workspace_root_from(&cwd) {
         return root;
     }
 
-    cwd.to_path_buf()
+    cwd
 }
 
-fn find_git_root_from(start_dir: &Path) -> Option<PathBuf> {
+fn find_workspace_root_from(start_dir: &Path) -> Option<PathBuf> {
+    let temp_boundary =
+        std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    find_workspace_root_from_with_temp_boundary(start_dir, Some(&temp_boundary))
+}
+
+fn find_workspace_root_from_with_temp_boundary(
+    start_dir: &Path,
+    temp_boundary: Option<&Path>,
+) -> Option<PathBuf> {
     let mut dir = start_dir.to_path_buf();
     loop {
-        if has_git_marker(&dir) {
+        // A shared temp root is not a safe implicit workspace boundary: any
+        // local user can place a marker there and capture otherwise unrelated
+        // temporary projects. Repositories nested below it are still found.
+        if temp_boundary.is_some_and(|boundary| dir == boundary) {
+            break;
+        }
+        if has_workspace_marker(&dir) {
             return Some(dir);
         }
         if !dir.pop() {
@@ -125,6 +161,12 @@ fn find_git_root_from(start_dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn has_workspace_marker(dir: &Path) -> bool {
+    WORKSPACE_MARKERS
+        .iter()
+        .any(|marker| dir.join(marker).exists())
 }
 
 /// Collect files under `root`.
@@ -353,6 +395,82 @@ mod tests {
     }
 
     #[test]
+    fn explicit_file_below_non_vcs_cwd_keeps_package_markers_in_lsp_scope() {
+        let tmp = tempdir().unwrap();
+        let tmp_root = canonical(tmp.path());
+
+        for (case, marker, source) in [
+            ("node", "package.json", "src/ui/main.ts"),
+            ("maven", "pom.xml", "src/main/java/example/Main.java"),
+        ] {
+            let workspace = tmp_root.join(case);
+            let file = workspace.join(source);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(workspace.join(marker), "{}").unwrap();
+            std::fs::write(&file, "").unwrap();
+
+            let boundary = find_project_root_with_cwd(Some(&file), &workspace);
+            assert_eq!(boundary, workspace);
+
+            let lsp_root = crate::command::lsp_root::resolve_lsp_root(&file, &boundary, &[marker]);
+            assert_eq!(lsp_root, workspace);
+        }
+    }
+
+    #[test]
+    fn explicit_non_project_file_and_directory_use_safe_fallbacks() {
+        let tmp = tempdir().unwrap();
+        let tmp_root = canonical(tmp.path());
+        let cwd = tmp_root.join("workspace");
+        let nested = cwd.join("notes");
+        let file = nested.join("note.txt");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(&file, "hello").unwrap();
+
+        assert_eq!(find_project_root_with_cwd(Some(&file), &cwd), cwd);
+        assert_eq!(find_project_root_with_cwd(Some(&nested), &cwd), nested);
+    }
+
+    #[test]
+    fn alternate_vcs_and_helix_markers_define_workspace_roots() {
+        let tmp = tempdir().unwrap();
+        let tmp_root = canonical(tmp.path());
+
+        for marker in [".svn", ".jj", ".helix"] {
+            let workspace = tmp_root.join(marker.trim_start_matches('.'));
+            let nested = workspace.join("a/b");
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::create_dir(workspace.join(marker)).unwrap();
+
+            assert_eq!(
+                find_project_root_with_cwd(Some(&nested), &nested),
+                workspace
+            );
+        }
+    }
+
+    #[test]
+    fn shared_temp_root_marker_cannot_capture_unrelated_workspaces() {
+        let tmp = tempdir().unwrap();
+        let shared_temp = canonical(tmp.path()).join("shared-temp");
+        let unrelated = shared_temp.join("session/project/src");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::create_dir(shared_temp.join(".git")).unwrap();
+
+        assert_eq!(
+            find_workspace_root_from_with_temp_boundary(&unrelated, Some(&shared_temp)),
+            None
+        );
+
+        let nested_repo = shared_temp.join("session/project");
+        std::fs::create_dir(nested_repo.join(".git")).unwrap();
+        assert_eq!(
+            find_workspace_root_from_with_temp_boundary(&unrelated, Some(&shared_temp)),
+            Some(nested_repo)
+        );
+    }
+
+    #[test]
     fn find_project_root_resolves_relative_path_before_git_search() {
         let tmp = tempdir().unwrap();
         let tmp_root = canonical(tmp.path());
@@ -371,13 +489,13 @@ mod tests {
     }
 
     #[test]
-    fn find_project_root_returns_cwd_when_no_git_in_cwd_chain() {
+    fn find_project_root_returns_cwd_when_no_workspace_marker_is_found() {
         let tmp = tempdir().unwrap();
         let cwd = tmp.path().join("cwd").join("subdir");
         std::fs::create_dir_all(&cwd).unwrap();
 
         let root_no_arg = find_project_root_with_cwd(None, &cwd);
-        assert_eq!(root_no_arg, cwd);
+        assert_eq!(root_no_arg, canonical(&cwd));
     }
 
     #[test]

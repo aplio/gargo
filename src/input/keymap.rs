@@ -152,9 +152,44 @@ pub fn resolve(key: KeyEvent, state: &mut KeyState, mode: &Mode, is_recording: b
                     id: "lsp.goto_definition".to_string(),
                 },
             )),
+            KeyCode::Char('D') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.goto_declaration".to_string(),
+                },
+            )),
+            KeyCode::Char('y') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.goto_type_definition".to_string(),
+                },
+            )),
+            KeyCode::Char('i') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.goto_implementation".to_string(),
+                },
+            )),
             KeyCode::Char('r') => app(AppAction::Integration(
                 IntegrationAction::RunPluginCommand {
                     id: "lsp.find_references".to_string(),
+                },
+            )),
+            KeyCode::Char(']') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.diagnostic_next".to_string(),
+                },
+            )),
+            KeyCode::Char('[') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.diagnostic_previous".to_string(),
+                },
+            )),
+            KeyCode::Char('q') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.diagnostics_document".to_string(),
+                },
+            )),
+            KeyCode::Char('Q') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.diagnostics_workspace".to_string(),
                 },
             )),
             KeyCode::Char('e') => core(CoreAction::MoveToFileEnd),
@@ -182,7 +217,32 @@ pub fn resolve(key: KeyEvent, state: &mut KeyState, mode: &Mode, is_recording: b
             KeyCode::Char('b') => app(AppAction::Workspace(WorkspaceAction::OpenBufferPicker)),
             KeyCode::Char('j') => app(AppAction::Workspace(WorkspaceAction::OpenJumpListPicker)),
             KeyCode::Char('s') => app(AppAction::Workspace(WorkspaceAction::OpenSymbolPicker)),
+            KeyCode::Char('S') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.document_symbols".to_string(),
+                },
+            )),
+            KeyCode::Char('y') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.workspace_symbols".to_string(),
+                },
+            )),
+            KeyCode::Char('i') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.toggle_inlay_hints".to_string(),
+                },
+            )),
             KeyCode::Char('p') => app(AppAction::Workspace(WorkspaceAction::OpenCommandPalette)),
+            KeyCode::Char('r') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.rename".to_string(),
+                },
+            )),
+            KeyCode::Char('a') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.code_actions".to_string(),
+                },
+            )),
             KeyCode::Char('/') => app(AppAction::Workspace(WorkspaceAction::OpenGlobalSearch)),
             KeyCode::Char('g') => app(AppAction::Workspace(
                 WorkspaceAction::ToggleChangedFilesSidebar,
@@ -291,6 +351,11 @@ fn resolve_insert(key: KeyEvent, state: &mut KeyState) -> Action {
             return core(action);
         }
         match key.code {
+            KeyCode::Char(' ') => app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.completion".to_string(),
+                },
+            )),
             KeyCode::Char('d') => core(CoreAction::DeleteForward),
             KeyCode::Char('h') => core(CoreAction::DeleteBackward),
             KeyCode::Char('j') => core(CoreAction::InsertNewline),
@@ -322,6 +387,7 @@ fn resolve_insert(key: KeyEvent, state: &mut KeyState) -> Action {
                 core(CoreAction::InsertText("\n".to_string()))
             }
             KeyCode::Tab => core(CoreAction::InsertChar('\t')),
+            KeyCode::BackTab => core(CoreAction::Dedent),
             KeyCode::Char(c) => core(CoreAction::InsertChar(c)),
             _ => core(CoreAction::Noop),
         }
@@ -587,6 +653,51 @@ mod tests {
     }
 
     #[test]
+    fn goto_g_upper_d_requests_lsp_declaration() {
+        let mut state = KeyState::Goto;
+        let action = resolve(key('D'), &mut state, &Mode::Normal, false);
+        assert_eq!(
+            action,
+            app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.goto_declaration".to_string(),
+                }
+            ))
+        );
+        assert_eq!(state, KeyState::Normal);
+    }
+
+    #[test]
+    fn goto_gy_requests_lsp_type_definition() {
+        let mut state = KeyState::Goto;
+        let action = resolve(key('y'), &mut state, &Mode::Normal, false);
+        assert_eq!(
+            action,
+            app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.goto_type_definition".to_string(),
+                }
+            ))
+        );
+        assert_eq!(state, KeyState::Normal);
+    }
+
+    #[test]
+    fn goto_gi_requests_lsp_implementation() {
+        let mut state = KeyState::Goto;
+        let action = resolve(key('i'), &mut state, &Mode::Normal, false);
+        assert_eq!(
+            action,
+            app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.goto_implementation".to_string(),
+                }
+            ))
+        );
+        assert_eq!(state, KeyState::Normal);
+    }
+
+    #[test]
     fn goto_gr_requests_lsp_references() {
         let mut state = KeyState::Goto;
         let action = resolve(key('r'), &mut state, &Mode::Normal, false);
@@ -599,6 +710,28 @@ mod tests {
             ))
         );
         assert_eq!(state, KeyState::Normal);
+    }
+
+    #[test]
+    fn goto_diagnostic_keys_request_navigation_and_pickers() {
+        for (key_char, command_id) in [
+            (']', "lsp.diagnostic_next"),
+            ('[', "lsp.diagnostic_previous"),
+            ('q', "lsp.diagnostics_document"),
+            ('Q', "lsp.diagnostics_workspace"),
+        ] {
+            let mut state = KeyState::Goto;
+            let action = resolve(key(key_char), &mut state, &Mode::Normal, false);
+            assert_eq!(
+                action,
+                app(AppAction::Integration(
+                    IntegrationAction::RunPluginCommand {
+                        id: command_id.to_string(),
+                    }
+                ))
+            );
+            assert_eq!(state, KeyState::Normal);
+        }
     }
 
     #[test]
@@ -692,6 +825,34 @@ mod tests {
     }
 
     #[test]
+    fn space_r_requests_lsp_rename() {
+        let mut state = KeyState::Space;
+        assert_eq!(
+            resolve(key('r'), &mut state, &Mode::Normal, false),
+            app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.rename".to_string(),
+                }
+            ))
+        );
+        assert_eq!(state, KeyState::Normal);
+    }
+
+    #[test]
+    fn space_a_requests_lsp_code_actions() {
+        let mut state = KeyState::Space;
+        assert_eq!(
+            resolve(key('a'), &mut state, &Mode::Normal, false),
+            app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.code_actions".to_string(),
+                }
+            ))
+        );
+        assert_eq!(state, KeyState::Normal);
+    }
+
+    #[test]
     fn space_j_opens_jump_picker() {
         let mut state = KeyState::Space;
         let action = resolve(key('j'), &mut state, &Mode::Normal, false);
@@ -711,6 +872,27 @@ mod tests {
             app(AppAction::Workspace(WorkspaceAction::OpenSymbolPicker))
         );
         assert_eq!(state, KeyState::Normal);
+    }
+
+    #[test]
+    fn space_lsp_symbols_and_inlay_bindings_run_plugin_commands() {
+        for (character, command) in [
+            ('S', "lsp.document_symbols"),
+            ('y', "lsp.workspace_symbols"),
+            ('i', "lsp.toggle_inlay_hints"),
+        ] {
+            let mut state = KeyState::Space;
+            let action = resolve(key(character), &mut state, &Mode::Normal, false);
+            assert_eq!(
+                action,
+                app(AppAction::Integration(
+                    IntegrationAction::RunPluginCommand {
+                        id: command.to_string(),
+                    },
+                ))
+            );
+            assert_eq!(state, KeyState::Normal);
+        }
     }
 
     #[test]
@@ -1171,6 +1353,39 @@ mod tests {
                     id: "lsp.goto_definition".to_string(),
                 }
             ))
+        );
+    }
+
+    #[test]
+    fn ctrl_space_requests_lsp_completion_in_insert_mode() {
+        let mut state = KeyState::Normal;
+        let action = resolve(
+            ctrl_key(KeyCode::Char(' ')),
+            &mut state,
+            &Mode::Insert,
+            false,
+        );
+        assert_eq!(
+            action,
+            app(AppAction::Integration(
+                IntegrationAction::RunPluginCommand {
+                    id: "lsp.completion".to_string(),
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn shift_tab_maps_to_dedent_for_snippet_navigation_or_regular_insert_dedent() {
+        let mut state = KeyState::Normal;
+        assert_eq!(
+            resolve(
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+                &mut state,
+                &Mode::Insert,
+                false,
+            ),
+            core(CoreAction::Dedent)
         );
     }
 

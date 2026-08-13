@@ -24,6 +24,14 @@ use crate::ui::framework::window_manager::{
 };
 use crate::ui::overlays::command_helper::CommandHelper;
 use crate::ui::overlays::editor::find_replace::FindReplacePopup;
+use crate::ui::overlays::editor::lsp_actions::{
+    LspCodeActionKeyResult, LspCodeActionPopup, LspDocumentLinkKeyResult, LspDocumentLinkPopup,
+    LspRenameKeyResult, LspRenamePopup,
+};
+use crate::ui::overlays::editor::lsp_completion::{LspCompletionKeyResult, LspCompletionPopup};
+use crate::ui::overlays::editor::lsp_documentation::{
+    LspDocumentationKeyResult, LspDocumentationPopup,
+};
 use crate::ui::overlays::editor::markdown_link_hover::{HoverKeyResult, MarkdownLinkHover};
 use crate::ui::overlays::explorer::popup::ExplorerPopup;
 use crate::ui::overlays::explorer::sidebar::Explorer;
@@ -88,6 +96,11 @@ pub struct Compositor {
     recent_project_popup: Option<RecentProjectPopup>,
     save_as_popup: Option<SaveAsPopup>,
     find_replace_popup: Option<FindReplacePopup>,
+    lsp_completion: Option<LspCompletionPopup>,
+    lsp_rename: Option<LspRenamePopup>,
+    lsp_code_actions: Option<LspCodeActionPopup>,
+    lsp_document_links: Option<LspDocumentLinkPopup>,
+    lsp_documentation: Option<LspDocumentationPopup>,
     markdown_link_hover: Option<MarkdownLinkHover>,
     search_bar: Option<SearchBar>,
     explorer: Option<Explorer>,
@@ -130,6 +143,11 @@ impl Compositor {
             recent_project_popup: None,
             save_as_popup: None,
             find_replace_popup: None,
+            lsp_completion: None,
+            lsp_rename: None,
+            lsp_code_actions: None,
+            lsp_document_links: None,
+            lsp_documentation: None,
             markdown_link_hover: None,
             search_bar: None,
             explorer: None,

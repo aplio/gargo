@@ -171,7 +171,7 @@ impl App {
             .collect();
 
         let palette = Palette::new_reference_picker(format!("Definitions of '{name}'"), entries);
-        self.compositor.push_palette(palette);
+        self.push_palette(palette);
     }
 
     fn active_buffer_project_rel_path(&self) -> Option<String> {

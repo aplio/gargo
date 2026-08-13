@@ -10,8 +10,84 @@ impl Compositor {
         config: &Config,
         key_state: &KeyState,
     ) -> EventResult {
+        self.handle_key_with_snippet_tabstops(
+            key,
+            registry,
+            lang_registry,
+            config,
+            key_state,
+            false,
+        )
+    }
+
+    /// Handle a key while preserving snippet tabstop navigation.
+    ///
+    /// Completion surfaces normally use Tab and Shift-Tab for candidate
+    /// navigation. Once a completion has inserted a snippet, however, those
+    /// keys belong to the active tabstop session. Candidate navigation remains
+    /// available through arrows and Ctrl-n/Ctrl-p while the snippet is active.
+    pub fn handle_key_with_snippet_tabstops(
+        &mut self,
+        key: KeyEvent,
+        registry: &CommandRegistry,
+        lang_registry: &LanguageRegistry,
+        config: &Config,
+        key_state: &KeyState,
+        snippet_tabstops_active: bool,
+    ) -> EventResult {
+        let defer_tab_to_snippet = snippet_tabstops_active
+            && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+            && matches!(
+                key.modifiers,
+                crossterm::event::KeyModifiers::NONE | crossterm::event::KeyModifiers::SHIFT
+            );
         if let Some(ref mut palette) = self.palette {
             return palette.handle_key_event(key, registry, lang_registry, config);
+        }
+        if let Some(ref mut rename) = self.lsp_rename {
+            return match rename.handle_key(key) {
+                LspRenameKeyResult::Consumed => EventResult::Consumed,
+                LspRenameKeyResult::Close => {
+                    self.lsp_rename = None;
+                    EventResult::Consumed
+                }
+                LspRenameKeyResult::Submit { prompt, new_name } => {
+                    self.lsp_rename = None;
+                    EventResult::Action(Action::App(AppAction::Integration(
+                        IntegrationAction::SubmitLspRename { prompt, new_name },
+                    )))
+                }
+            };
+        }
+        if let Some(ref mut actions) = self.lsp_code_actions {
+            return match actions.handle_key(key) {
+                LspCodeActionKeyResult::Consumed => EventResult::Consumed,
+                LspCodeActionKeyResult::Close => {
+                    self.lsp_code_actions = None;
+                    EventResult::Consumed
+                }
+                LspCodeActionKeyResult::Select(selection) => {
+                    self.lsp_code_actions = None;
+                    EventResult::Action(Action::App(AppAction::Integration(
+                        IntegrationAction::SelectLspCodeAction(selection),
+                    )))
+                }
+            };
+        }
+        if let Some(ref mut links) = self.lsp_document_links {
+            return match links.handle_key(key) {
+                LspDocumentLinkKeyResult::Consumed => EventResult::Consumed,
+                LspDocumentLinkKeyResult::Close => {
+                    self.lsp_document_links = None;
+                    EventResult::Consumed
+                }
+                LspDocumentLinkKeyResult::Select(selection) => {
+                    self.lsp_document_links = None;
+                    EventResult::Action(Action::App(AppAction::Integration(
+                        IntegrationAction::SelectLspDocumentLink(selection),
+                    )))
+                }
+            };
         }
         if let Some(ref mut find_replace_popup) = self.find_replace_popup {
             return find_replace_popup.handle_key(key);
@@ -140,7 +216,51 @@ impl Compositor {
                 _ => EventResult::Consumed,
             };
         }
-        if let Some(ref mut hover) = self.markdown_link_hover {
+        if let Some(ref mut completion) = self.lsp_completion
+            && !defer_tab_to_snippet
+        {
+            match completion.handle_key(key) {
+                LspCompletionKeyResult::Ignored => {}
+                LspCompletionKeyResult::Consumed => return EventResult::Consumed,
+                LspCompletionKeyResult::Close { context } => {
+                    self.lsp_completion = None;
+                    return EventResult::Action(Action::App(AppAction::Integration(
+                        IntegrationAction::CloseLspCompletion { context },
+                    )));
+                }
+                LspCompletionKeyResult::Apply { context, item } => {
+                    return EventResult::Action(Action::App(AppAction::Integration(
+                        IntegrationAction::ApplyLspCompletion { context, item },
+                    )));
+                }
+                LspCompletionKeyResult::Resolve {
+                    context,
+                    item,
+                    accept_after_resolve,
+                } => {
+                    return EventResult::Action(Action::App(AppAction::Integration(
+                        IntegrationAction::ResolveLspCompletion {
+                            context,
+                            item,
+                            accept_after_resolve,
+                        },
+                    )));
+                }
+            }
+        }
+        if let Some(ref mut documentation) = self.lsp_documentation {
+            match documentation.handle_key(key) {
+                LspDocumentationKeyResult::Ignored => {}
+                LspDocumentationKeyResult::Consumed => return EventResult::Consumed,
+                LspDocumentationKeyResult::Close => {
+                    self.lsp_documentation = None;
+                    return EventResult::Consumed;
+                }
+            }
+        }
+        if let Some(ref mut hover) = self.markdown_link_hover
+            && !defer_tab_to_snippet
+        {
             match hover.handle_key(key) {
                 HoverKeyResult::Ignored => {}
                 HoverKeyResult::Consumed => return EventResult::Consumed,

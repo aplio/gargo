@@ -12,7 +12,15 @@ const MARKDOWN_TAGS_QUERY: &str = r#"
 "#;
 
 pub struct LanguageDef {
+    /// Stable, machine-readable language identifier used by Gargo's language
+    /// configuration and LSP routing. Unlike `name`, this is not UI text.
+    pub id: &'static str,
+    /// Human-readable language name shown in the editor UI.
     pub name: &'static str,
+    /// Language identifier sent in LSP `TextDocumentItem.languageId`.
+    pub lsp_language_id: &'static str,
+    /// Marker names used to resolve a per-document LSP workspace root.
+    pub lsp_root_markers: &'static [&'static str],
     pub language_fn: LanguageFn,
     pub highlight_query: &'static str,
     pub indent_query: Option<&'static str>,
@@ -34,7 +42,10 @@ impl LanguageRegistry {
     pub fn new() -> Self {
         let languages = vec![
             LanguageDef {
+                id: "rust",
                 name: "Rust",
+                lsp_language_id: "rust",
+                lsp_root_markers: &["Cargo.toml", "Cargo.lock"],
                 language_fn: tree_sitter_rust::LANGUAGE,
                 highlight_query: tree_sitter_rust::HIGHLIGHTS_QUERY,
                 indent_query: Some(indent::RUST_INDENT_QUERY),
@@ -42,15 +53,32 @@ impl LanguageRegistry {
                 extensions: &["rs"],
             },
             LanguageDef {
+                id: "javascript",
                 name: "JavaScript",
+                lsp_language_id: "javascript",
+                lsp_root_markers: &["package.json", "jsconfig.json"],
                 language_fn: tree_sitter_javascript::LANGUAGE,
                 highlight_query: tree_sitter_javascript::HIGHLIGHT_QUERY,
                 indent_query: Some(indent::JAVASCRIPT_INDENT_QUERY),
                 tags_query: Some(tree_sitter_javascript::TAGS_QUERY),
-                extensions: &["js", "mjs", "cjs", "jsx"],
+                extensions: &["js", "mjs", "cjs"],
             },
             LanguageDef {
+                id: "jsx",
+                name: "JSX",
+                lsp_language_id: "javascriptreact",
+                lsp_root_markers: &["package.json", "jsconfig.json"],
+                language_fn: tree_sitter_javascript::LANGUAGE,
+                highlight_query: tree_sitter_javascript::HIGHLIGHT_QUERY,
+                indent_query: Some(indent::JAVASCRIPT_INDENT_QUERY),
+                tags_query: Some(tree_sitter_javascript::TAGS_QUERY),
+                extensions: &["jsx"],
+            },
+            LanguageDef {
+                id: "typescript",
                 name: "TypeScript",
+                lsp_language_id: "typescript",
+                lsp_root_markers: &["package.json", "tsconfig.json"],
                 language_fn: tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
                 highlight_query: tree_sitter_typescript::HIGHLIGHTS_QUERY,
                 indent_query: Some(indent::TYPESCRIPT_INDENT_QUERY),
@@ -58,7 +86,10 @@ impl LanguageRegistry {
                 extensions: &["ts", "mts", "cts"],
             },
             LanguageDef {
+                id: "tsx",
                 name: "TSX",
+                lsp_language_id: "typescriptreact",
+                lsp_root_markers: &["package.json", "tsconfig.json"],
                 language_fn: tree_sitter_typescript::LANGUAGE_TSX,
                 highlight_query: tree_sitter_typescript::HIGHLIGHTS_QUERY,
                 indent_query: Some(indent::TYPESCRIPT_INDENT_QUERY),
@@ -66,7 +97,10 @@ impl LanguageRegistry {
                 extensions: &["tsx"],
             },
             LanguageDef {
+                id: "python",
                 name: "Python",
+                lsp_language_id: "python",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_python::LANGUAGE,
                 highlight_query: tree_sitter_python::HIGHLIGHTS_QUERY,
                 indent_query: None,
@@ -74,7 +108,10 @@ impl LanguageRegistry {
                 extensions: &["py", "pyi"],
             },
             LanguageDef {
+                id: "go",
                 name: "Go",
+                lsp_language_id: "go",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_go::LANGUAGE,
                 highlight_query: tree_sitter_go::HIGHLIGHTS_QUERY,
                 indent_query: Some(indent::GO_INDENT_QUERY),
@@ -82,7 +119,10 @@ impl LanguageRegistry {
                 extensions: &["go"],
             },
             LanguageDef {
+                id: "c",
                 name: "C",
+                lsp_language_id: "c",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_c::LANGUAGE,
                 highlight_query: tree_sitter_c::HIGHLIGHT_QUERY,
                 indent_query: Some(indent::C_INDENT_QUERY),
@@ -90,7 +130,10 @@ impl LanguageRegistry {
                 extensions: &["c", "h"],
             },
             LanguageDef {
+                id: "json",
                 name: "JSON",
+                lsp_language_id: "json",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_json::LANGUAGE,
                 highlight_query: tree_sitter_json::HIGHLIGHTS_QUERY,
                 indent_query: Some(indent::JSON_INDENT_QUERY),
@@ -98,7 +141,10 @@ impl LanguageRegistry {
                 extensions: &["json"],
             },
             LanguageDef {
+                id: "toml",
                 name: "TOML",
+                lsp_language_id: "toml",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_toml_ng::LANGUAGE,
                 highlight_query: tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
                 indent_query: None,
@@ -106,7 +152,10 @@ impl LanguageRegistry {
                 extensions: &["toml"],
             },
             LanguageDef {
+                id: "diff",
                 name: "Diff",
+                lsp_language_id: "diff",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_diff::LANGUAGE,
                 highlight_query: tree_sitter_diff::HIGHLIGHTS_QUERY,
                 indent_query: None,
@@ -114,15 +163,21 @@ impl LanguageRegistry {
                 extensions: &["diff", "patch"],
             },
             LanguageDef {
+                id: "java",
                 name: "Java",
+                lsp_language_id: "java",
+                lsp_root_markers: &["pom.xml", "build.gradle", "build.gradle.kts"],
                 language_fn: tree_sitter_java::LANGUAGE,
                 highlight_query: tree_sitter_java::HIGHLIGHTS_QUERY,
                 indent_query: None,
                 tags_query: Some(tree_sitter_java::TAGS_QUERY),
-                extensions: &["java"],
+                extensions: &["java", "jav", "pde"],
             },
             LanguageDef {
+                id: "php",
                 name: "PHP",
+                lsp_language_id: "php",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_php::LANGUAGE_PHP,
                 highlight_query: tree_sitter_php::HIGHLIGHTS_QUERY,
                 indent_query: None,
@@ -130,7 +185,10 @@ impl LanguageRegistry {
                 extensions: &["php", "phtml"],
             },
             LanguageDef {
+                id: "html",
                 name: "HTML",
+                lsp_language_id: "html",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_html::LANGUAGE,
                 highlight_query: tree_sitter_html::HIGHLIGHTS_QUERY,
                 indent_query: None,
@@ -138,7 +196,10 @@ impl LanguageRegistry {
                 extensions: &["html", "htm"],
             },
             LanguageDef {
+                id: "markdown",
                 name: "Markdown",
+                lsp_language_id: "markdown",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_md::LANGUAGE,
                 highlight_query: tree_sitter_md::HIGHLIGHT_QUERY_BLOCK,
                 indent_query: None,
@@ -146,7 +207,10 @@ impl LanguageRegistry {
                 extensions: &["md", "markdown"],
             },
             LanguageDef {
+                id: "yaml",
                 name: "YAML",
+                lsp_language_id: "yaml",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_yaml::LANGUAGE,
                 highlight_query: tree_sitter_yaml::HIGHLIGHTS_QUERY,
                 indent_query: None,
@@ -154,7 +218,10 @@ impl LanguageRegistry {
                 extensions: &["yml", "yaml"],
             },
             LanguageDef {
+                id: "xml",
                 name: "XML",
+                lsp_language_id: "xml",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_xml::LANGUAGE_XML,
                 highlight_query: tree_sitter_xml::XML_HIGHLIGHT_QUERY,
                 indent_query: None,
@@ -162,7 +229,10 @@ impl LanguageRegistry {
                 extensions: &["xml", "svg", "xhtml", "xsd", "xsl"],
             },
             LanguageDef {
+                id: "css",
                 name: "CSS",
+                lsp_language_id: "css",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_css::LANGUAGE,
                 highlight_query: tree_sitter_css::HIGHLIGHTS_QUERY,
                 indent_query: None,
@@ -170,7 +240,10 @@ impl LanguageRegistry {
                 extensions: &["css"],
             },
             LanguageDef {
+                id: "bash",
                 name: "Bash",
+                lsp_language_id: "bash",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_bash::LANGUAGE,
                 highlight_query: tree_sitter_bash::HIGHLIGHT_QUERY,
                 indent_query: None,
@@ -178,7 +251,10 @@ impl LanguageRegistry {
                 extensions: &["sh", "bash", "zsh"],
             },
             LanguageDef {
+                id: "cpp",
                 name: "C++",
+                lsp_language_id: "cpp",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_cpp::LANGUAGE,
                 highlight_query: tree_sitter_cpp::HIGHLIGHT_QUERY,
                 indent_query: None,
@@ -186,7 +262,10 @@ impl LanguageRegistry {
                 extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
             },
             LanguageDef {
+                id: "ruby",
                 name: "Ruby",
+                lsp_language_id: "ruby",
+                lsp_root_markers: &[],
                 language_fn: tree_sitter_ruby::LANGUAGE,
                 highlight_query: tree_sitter_ruby::HIGHLIGHTS_QUERY,
                 indent_query: None,
@@ -225,8 +304,14 @@ mod tests {
         let reg = LanguageRegistry::new();
         let lang = reg.detect_by_extension("app.tsx").unwrap();
         assert_eq!(lang.name, "TSX");
+        assert_eq!(lang.id, "tsx");
+        assert_eq!(lang.lsp_language_id, "typescriptreact");
+        assert_eq!(lang.lsp_root_markers, &["package.json", "tsconfig.json"]);
         let lang = reg.detect_by_extension("index.ts").unwrap();
         assert_eq!(lang.name, "TypeScript");
+        assert_eq!(lang.id, "typescript");
+        assert_eq!(lang.lsp_language_id, "typescript");
+        assert_eq!(lang.lsp_root_markers, &["package.json", "tsconfig.json"]);
     }
 
     #[test]
@@ -247,6 +332,13 @@ mod tests {
         let reg = LanguageRegistry::new();
         let lang = reg.detect_by_extension("Main.java").unwrap();
         assert_eq!(lang.name, "Java");
+        assert_eq!(lang.id, "java");
+        assert_eq!(lang.lsp_language_id, "java");
+        assert_eq!(
+            lang.lsp_root_markers,
+            &["pom.xml", "build.gradle", "build.gradle.kts"]
+        );
+        assert_eq!(reg.detect_by_extension("Sketch.pde").unwrap().id, "java");
     }
 
     #[test]
@@ -272,6 +364,34 @@ mod tests {
         let reg = LanguageRegistry::new();
         let lang = reg.detect_by_extension("app.js").unwrap();
         assert_eq!(lang.name, "JavaScript");
+        assert_eq!(lang.id, "javascript");
+        assert_eq!(lang.lsp_language_id, "javascript");
+        assert_eq!(lang.lsp_root_markers, &["package.json", "jsconfig.json"]);
+
+        let jsx = reg.detect_by_extension("component.jsx").unwrap();
+        assert_eq!(jsx.name, "JSX");
+        assert_eq!(jsx.id, "jsx");
+        assert_eq!(jsx.lsp_language_id, "javascriptreact");
+        assert_eq!(jsx.lsp_root_markers, &["package.json", "jsconfig.json"]);
+        assert_eq!(
+            LanguageRegistry::ts_language(lang.language_fn),
+            LanguageRegistry::ts_language(jsx.language_fn),
+            "JavaScript and JSX must share the JavaScript grammar"
+        );
+    }
+
+    #[test]
+    fn language_ids_are_unique_and_stable() {
+        let reg = LanguageRegistry::new();
+        let mut seen = std::collections::HashSet::new();
+        for language in &reg.languages {
+            assert!(!language.id.is_empty());
+            assert!(
+                seen.insert(language.id),
+                "duplicate language id: {}",
+                language.id
+            );
+        }
     }
 
     #[test]

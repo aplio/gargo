@@ -314,10 +314,63 @@ impl Compositor {
             return Ok(());
         }
 
+        if let Some(ref rename) = self.lsp_rename {
+            let cursor_position = rename.render_overlay(&mut self.current);
+            draw_diff(&self.previous, &self.current, stdout)?;
+            if let Some((cx, cy)) = cursor_position {
+                queue!(stdout, MoveTo(cx, cy))?;
+                queue!(stdout, SetCursorStyle::BlinkingBar)?;
+                queue!(stdout, cursor::Show)?;
+            }
+            end_frame(stdout)?;
+            std::mem::swap(&mut self.current, &mut self.previous);
+            return Ok(());
+        }
+
+        if let Some(ref actions) = self.lsp_code_actions {
+            actions.render_overlay(&mut self.current);
+            draw_diff(&self.previous, &self.current, stdout)?;
+            queue!(stdout, cursor::Hide)?;
+            end_frame(stdout)?;
+            std::mem::swap(&mut self.current, &mut self.previous);
+            return Ok(());
+        }
+
+        if let Some(ref links) = self.lsp_document_links {
+            links.render_overlay(&mut self.current);
+            draw_diff(&self.previous, &self.current, stdout)?;
+            queue!(stdout, cursor::Hide)?;
+            end_frame(stdout)?;
+            std::mem::swap(&mut self.current, &mut self.previous);
+            return Ok(());
+        }
+
         if let Some(ref hover) = self.markdown_link_hover
             && let Some((cursor_x, cursor_y, _)) = self.focused_window_cursor(ctx)
         {
             hover.render_overlay(
+                &mut self.current,
+                cursor_x as usize,
+                cursor_y as usize,
+                ctx.theme,
+            );
+        }
+
+        if let Some(ref completion) = self.lsp_completion
+            && let Some((cursor_x, cursor_y, _)) = self.focused_window_cursor(ctx)
+        {
+            completion.render_overlay(
+                &mut self.current,
+                cursor_x as usize,
+                cursor_y as usize,
+                ctx.theme,
+            );
+        }
+
+        if let Some(ref documentation) = self.lsp_documentation
+            && let Some((cursor_x, cursor_y, _)) = self.focused_window_cursor(ctx)
+        {
+            documentation.render_overlay(
                 &mut self.current,
                 cursor_x as usize,
                 cursor_y as usize,

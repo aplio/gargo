@@ -24,10 +24,12 @@ use crate::ui::shared::file_browser::{
     is_valid_relative_subpath, is_valid_single_name, sort_by_name_case_insensitive,
 };
 use crate::ui::shared::filtering::fuzzy_match;
-use crate::ui::text::{slice_display_window, truncate_to_width};
+use crate::ui::text::{
+    DisplayWindow, slice_display_window, truncate_to_width, wrap_display_windows,
+};
 use crate::ui::text_input::delete_prev_word_input;
 
-use super::preview_wrap::{preview_max_scroll, preview_rows};
+use super::preview_wrap::{max_scroll_by_heights, preview_max_scroll, preview_rows};
 use crate::ui::views::text_view::{git_gutter_style, render_highlighted_line_windowed};
 
 const PREVIEW_MAX_LINES: usize = 500;
@@ -879,7 +881,7 @@ impl Explorer {
         // Side-by-side branch-compare preview: aligned base/worktree rows
         // replace the inline file body entirely.
         if split_active {
-            self.render_preview_split(surface, x, body_y, width, body_h, theme);
+            self.render_preview_split(surface, x, body_y, width, body_h, theme, wrap);
             return;
         }
 
@@ -995,6 +997,7 @@ impl Explorer {
     /// Render the aligned split rows: base version left, worktree right,
     /// separated by a dim divider column. Removed/changed lines color the
     /// left side, added/changed lines the right, GitHub-PR style.
+    #[allow(clippy::too_many_arguments)]
     fn render_preview_split(
         &mut self,
         surface: &mut Surface,
@@ -1003,10 +1006,41 @@ impl Explorer {
         width: usize,
         height: usize,
         theme: &Theme,
+        wrap: bool,
     ) {
         let dim_style = CellStyle {
             dim: true,
             ..CellStyle::default()
+        };
+
+        let left_w = width.saturating_sub(1) / 2;
+        let divider_x = x + left_w;
+        let right_x = divider_x + 1;
+        let right_w = (x + width).saturating_sub(right_x);
+
+        // Screen-row slices of one side's cell: soft-wrapped when `wrap` is
+        // on, otherwise a single window at the horizontal scroll offset.
+        let hscroll = self.preview_horizontal_scroll;
+        fn side_windows(
+            cell: Option<&SplitCell>,
+            w: usize,
+            wrap: bool,
+            hscroll: usize,
+        ) -> Vec<DisplayWindow<'_>> {
+            match cell {
+                None => Vec::new(),
+                Some(c) if wrap => wrap_display_windows(&c.content, w),
+                Some(c) => vec![slice_display_window(&c.content, hscroll, w)],
+            }
+        }
+        // An aligned row is as tall as its longer side so both stay in step.
+        let row_height = |r: &SplitRow| -> usize {
+            if !wrap {
+                return 1;
+            }
+            let l = side_windows(r.left.as_ref(), left_w, wrap, hscroll).len();
+            let rr = side_windows(r.right.as_ref(), right_w, wrap, hscroll).len();
+            l.max(rr).max(1)
         };
 
         // Jump to the pending first-diff target; rows are available
@@ -1014,15 +1048,11 @@ impl Explorer {
         if let Some(target) = self.preview_target_line.take() {
             self.preview_scroll = target.saturating_sub(height / 3);
         }
-        let max_vscroll = self.preview_split_rows.len().saturating_sub(height);
+        let rows = &self.preview_split_rows;
+        let max_vscroll = max_scroll_by_heights(rows.len(), height, |i| row_height(&rows[i]));
         if self.preview_scroll > max_vscroll {
             self.preview_scroll = max_vscroll;
         }
-
-        let left_w = width.saturating_sub(1) / 2;
-        let divider_x = x + left_w;
-        let right_x = divider_x + 1;
-        let right_w = (x + width).saturating_sub(right_x);
 
         // A side is syntax-highlighted when its language was detected; the
         // diff kind then moves from text color to a background tint so token
@@ -1030,10 +1060,11 @@ impl Explorer {
         let left_highlighted = !self.preview_split_left_spans.is_empty();
         let right_highlighted = !self.preview_split_right_spans.is_empty();
 
-        for row in 0..height {
-            let idx = self.preview_scroll + row;
-            let screen_row = y + row;
-            let split_row = self.preview_split_rows.get(idx);
+        let mut screen_row = y;
+        let mut idx = self.preview_scroll;
+        while screen_row < y + height {
+            let split_row = rows.get(idx);
+            idx += 1;
             let left_cell = split_row.and_then(|r| r.left.as_ref());
             let right_cell = split_row.and_then(|r| r.right.as_ref());
             let left_spans = left_cell
@@ -1048,31 +1079,36 @@ impl Explorer {
                         .get(&c.line_no.saturating_sub(1))
                 })
                 .map(Vec::as_slice);
-            put_split_cell(
-                surface,
-                x,
-                screen_row,
-                left_w,
-                left_cell,
-                true,
-                left_highlighted,
-                left_spans,
-                self.preview_horizontal_scroll,
-                theme,
-            );
-            surface.put_str(divider_x, screen_row, "\u{2502}", &dim_style);
-            put_split_cell(
-                surface,
-                right_x,
-                screen_row,
-                right_w,
-                right_cell,
-                false,
-                right_highlighted,
-                right_spans,
-                self.preview_horizontal_scroll,
-                theme,
-            );
+            let left_windows = side_windows(left_cell, left_w, wrap, hscroll);
+            let right_windows = side_windows(right_cell, right_w, wrap, hscroll);
+            let row_h = split_row.map_or(1, &row_height);
+            for k in 0..row_h {
+                if screen_row >= y + height {
+                    break;
+                }
+                put_split_cell(
+                    surface,
+                    (x, screen_row, left_w),
+                    left_cell,
+                    left_windows.get(k).copied(),
+                    true,
+                    left_highlighted,
+                    left_spans,
+                    theme,
+                );
+                surface.put_str(divider_x, screen_row, "\u{2502}", &dim_style);
+                put_split_cell(
+                    surface,
+                    (right_x, screen_row, right_w),
+                    right_cell,
+                    right_windows.get(k).copied(),
+                    false,
+                    right_highlighted,
+                    right_spans,
+                    theme,
+                );
+                screen_row += 1;
+            }
         }
     }
 
@@ -2483,17 +2519,19 @@ fn split_cell_bg(kind: SplitKind, is_left: bool, ui: &UiColors) -> Option<Color>
 /// renders as a blank filler. When `highlighted` is set the content renders
 /// with its syntax highlight spans and the diff kind becomes a background
 /// tint; otherwise (no language detected) the diff kind colors the text.
+///
+/// `window` is the slice of the cell's text for this screen row; `None` on a
+/// cell that exists means a continuation row past this side's wrapped text,
+/// drawn blank but keeping the diff tint.
 #[allow(clippy::too_many_arguments)]
 fn put_split_cell(
     surface: &mut Surface,
-    x: usize,
-    y: usize,
-    width: usize,
+    (x, y, width): (usize, usize, usize),
     cell: Option<&SplitCell>,
+    window: Option<DisplayWindow<'_>>,
     is_left: bool,
     highlighted: bool,
     spans: Option<&[HighlightSpan]>,
-    horizontal_scroll: usize,
     theme: &Theme,
 ) {
     if width == 0 {
@@ -2503,11 +2541,11 @@ fn put_split_cell(
         surface.fill_region(x, y, width, ' ', &CellStyle::default());
         return;
     };
-    let window = slice_display_window(&cell.content, horizontal_scroll, width);
+    let (visible, used_width) = window.map_or(("", 0), |w| (w.visible, w.used_width));
     if highlighted {
         let default_style = CellStyle::default();
-        match spans {
-            Some(spans) => {
+        match (spans, window) {
+            (Some(spans), Some(window)) => {
                 render_highlighted_line_windowed(
                     surface,
                     (y, x),
@@ -2518,13 +2556,13 @@ fn put_split_cell(
                     theme,
                 );
             }
-            None => {
-                surface.put_str(x, y, window.visible, &default_style);
+            _ => {
+                surface.put_str(x, y, visible, &default_style);
             }
         }
-        let pad = width.saturating_sub(window.used_width);
+        let pad = width.saturating_sub(used_width);
         if pad > 0 {
-            surface.fill_region(x + window.used_width, y, pad, ' ', &default_style);
+            surface.fill_region(x + used_width, y, pad, ' ', &default_style);
         }
         if let Some(bg) = split_cell_bg(cell.kind, is_left, &theme.ui) {
             for cx in x..x + width {
@@ -2533,10 +2571,10 @@ fn put_split_cell(
         }
     } else {
         let style = split_cell_style(cell.kind, is_left, theme);
-        surface.put_str(x, y, window.visible, &style);
-        let pad = width.saturating_sub(window.used_width);
+        surface.put_str(x, y, visible, &style);
+        let pad = width.saturating_sub(used_width);
         if pad > 0 {
-            surface.fill_region(x + window.used_width, y, pad, ' ', &style);
+            surface.fill_region(x + used_width, y, pad, ' ', &style);
         }
     }
 }
@@ -2840,6 +2878,68 @@ mod tests {
         let inline_row = surface_row_text(&surface, 2, width);
         assert!(inline_row.contains("new-two"), "{inline_row:?}");
         assert!(!inline_row.contains("old-two"), "{inline_row:?}");
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn branch_compare_split_preview_soft_wraps_and_keeps_rows_aligned() {
+        let dir = setup("branch_diff_split_wrap");
+        run_git(&dir, &["init"]);
+        run_git(&dir, &["config", "user.name", "gargo-test"]);
+        run_git(&dir, &["config", "user.email", "gargo-test@example.com"]);
+        fs::write(dir.join("file.txt"), "one\nold-two\nthree\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-m", "base"]);
+        run_git(&dir, &["branch", "base"]);
+        // 23 chars: wraps to 3 rows in a 10-column side.
+        fs::write(
+            dir.join("file.txt"),
+            "one\nnew-two-and-much-longer\nthree\n",
+        )
+        .unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-m", "lengthen line 2"]);
+
+        let files = vec![GitFileEntry {
+            path: "file.txt".to_string(),
+            status_char: 'M',
+            staged: false,
+            additions: 1,
+            deletions: 1,
+        }];
+        let mut explorer = Explorer::new_branch_compare(dir.clone(), "base".to_string(), files);
+        explorer.select_by_name("file.txt");
+        explorer.set_preview_mode(true);
+        wait_for_preview(&mut explorer);
+        explorer.set_preview_split(true);
+        assert_eq!(explorer.preview_split_rows.len(), 3);
+
+        let theme = Theme::dark();
+        let width = 21; // left 10 | divider | right 10
+        let mut surface = Surface::new(width, 10);
+        explorer.render_preview(&mut surface, 0, 0, width, 10, &theme, true);
+        let side = |row: usize, left: bool| {
+            let text = surface_row_text(&surface, row, width);
+            let chars: Vec<char> = text.chars().collect();
+            let s: String = if left {
+                chars[..10].iter().collect()
+            } else {
+                chars[11..].iter().collect()
+            };
+            s.trim_end().to_string()
+        };
+
+        assert_eq!(side(1, true), "one");
+        assert_eq!(side(2, true), "old-two");
+        assert_eq!(side(2, false), "new-two-an");
+        assert_eq!(side(3, false), "d-much-lon");
+        assert_eq!(side(4, false), "ger");
+        // The shorter side pads with blank rows so the next pair stays aligned.
+        assert_eq!(side(3, true), "");
+        assert_eq!(side(4, true), "");
+        assert_eq!(side(5, true), "three");
+        assert_eq!(side(5, false), "three");
 
         cleanup(&dir);
     }

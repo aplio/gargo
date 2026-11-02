@@ -60,11 +60,27 @@ pub(super) fn preview_max_scroll(
     if !wrap {
         return lines.len().saturating_sub(body_h);
     }
+    max_scroll_by_heights(lines.len(), body_h, |idx| {
+        wrap_display_windows(&lines[idx], width).len()
+    })
+}
+
+/// Largest scroll (in logical items) such that items from there to the end
+/// fill at most `body_h` rows, where item `idx` occupies `height(idx)` rows.
+/// The last item is always reachable even when taller than the pane.
+pub(super) fn max_scroll_by_heights(
+    len: usize,
+    body_h: usize,
+    height: impl Fn(usize) -> usize,
+) -> usize {
+    if body_h == 0 || len == 0 {
+        return 0;
+    }
     let mut used = 0usize;
-    for (idx, line) in lines.iter().enumerate().rev() {
-        used += wrap_display_windows(line, width).len();
+    for idx in (0..len).rev() {
+        used += height(idx);
         if used > body_h {
-            return (idx + 1).min(lines.len() - 1);
+            return (idx + 1).min(len - 1);
         }
     }
     0

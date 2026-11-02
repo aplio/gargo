@@ -21,7 +21,9 @@ use crate::ui::shared::file_browser::{
     is_valid_relative_subpath, is_valid_single_name, sort_by_name_case_insensitive,
 };
 use crate::ui::shared::filtering::fuzzy_match;
-use crate::ui::text::{display_width, slice_display_window, truncate_to_width};
+use crate::ui::text::{display_width, truncate_to_width};
+
+use super::preview_wrap::{preview_max_scroll, preview_rows};
 use crate::ui::text_input::delete_prev_word_input;
 use crate::ui::views::text_view::render_highlighted_line_windowed;
 
@@ -101,6 +103,9 @@ pub struct ExplorerPopup {
     preview_lines: Vec<String>,
     preview_scroll: usize,
     preview_horizontal_scroll: usize,
+    /// Mirrors `config.wrap` as of the last render, so scroll clamping
+    /// between frames agrees with what is on screen.
+    preview_wrap: bool,
     preview_spans: HashMap<usize, Vec<HighlightSpan>>,
     preview_cache: PreviewCache,
     request_tx: Option<mpsc::Sender<PreviewRequest>>,
@@ -196,6 +201,7 @@ impl ExplorerPopup {
             preview_lines: Vec::new(),
             preview_scroll: 0,
             preview_horizontal_scroll: 0,
+            preview_wrap: false,
             preview_spans: HashMap::new(),
             preview_cache: HashMap::new(),
             request_tx: Some(req_tx),
@@ -455,16 +461,21 @@ impl ExplorerPopup {
         }
     }
 
-    fn preview_max_scroll(&self, content_h: usize) -> usize {
-        if content_h == 0 {
-            0
-        } else {
-            self.preview_lines.len().saturating_sub(content_h)
-        }
+    /// Text columns inside the preview panel's borders, mirroring the split
+    /// in `render_overlay`.
+    fn preview_inner_width_for_surface(cols: usize, rows: usize) -> usize {
+        let (popup_w, _) = Self::popup_size(cols, rows);
+        let gap = 2;
+        let left_w = popup_w.saturating_sub(gap) / 2;
+        popup_w.saturating_sub(gap + left_w).saturating_sub(2)
+    }
+
+    fn preview_max_scroll(&self, content_w: usize, content_h: usize) -> usize {
+        preview_max_scroll(&self.preview_lines, content_w, content_h, self.preview_wrap)
     }
 
     fn preview_max_horizontal_scroll(&self, content_w: usize) -> usize {
-        if content_w == 0 {
+        if content_w == 0 || self.preview_wrap {
             return 0;
         }
         self.preview_lines
@@ -474,8 +485,8 @@ impl ExplorerPopup {
             .unwrap_or(0)
     }
 
-    fn clamp_preview_scroll(&mut self, content_h: usize) {
-        let max_scroll = self.preview_max_scroll(content_h);
+    fn clamp_preview_scroll(&mut self, content_w: usize, content_h: usize) {
+        let max_scroll = self.preview_max_scroll(content_w, content_h);
         if self.preview_scroll > max_scroll {
             self.preview_scroll = max_scroll;
         }
@@ -488,8 +499,8 @@ impl ExplorerPopup {
         }
     }
 
-    fn scroll_preview_down_lines(&mut self, lines: usize, content_h: usize) {
-        let max_scroll = self.preview_max_scroll(content_h);
+    fn scroll_preview_down_lines(&mut self, lines: usize, content_w: usize, content_h: usize) {
+        let max_scroll = self.preview_max_scroll(content_w, content_h);
         self.preview_scroll = self.preview_scroll.saturating_add(lines).min(max_scroll);
     }
 
@@ -520,7 +531,8 @@ impl ExplorerPopup {
         };
         match kind {
             MouseEventKind::ScrollDown => {
-                self.scroll_preview_down_lines(MOUSE_SCROLL_LINES, content_h);
+                let content_w = Self::preview_inner_width_for_surface(cols, rows);
+                self.scroll_preview_down_lines(MOUSE_SCROLL_LINES, content_w, content_h);
                 EventResult::Consumed
             }
             MouseEventKind::ScrollUp => {
@@ -1198,7 +1210,13 @@ impl ExplorerPopup {
         }
     }
 
-    pub fn render_overlay(&mut self, surface: &mut Surface, theme: &Theme) -> Option<(u16, u16)> {
+    pub fn render_overlay(
+        &mut self,
+        surface: &mut Surface,
+        theme: &Theme,
+        wrap: bool,
+    ) -> Option<(u16, u16)> {
+        self.preview_wrap = wrap;
         let cols = surface.width;
         let rows = surface.height;
         let (popup_w, popup_h) = Self::popup_size(cols, rows);
@@ -1396,6 +1414,7 @@ impl ExplorerPopup {
             preview_lines: Vec::new(),
             preview_scroll: 0,
             preview_horizontal_scroll: 0,
+            preview_wrap: false,
             preview_spans: HashMap::new(),
             preview_cache: HashMap::new(),
             request_tx: None,
@@ -1427,8 +1446,16 @@ impl ExplorerPopup {
             dim: true,
             ..CellStyle::default()
         };
-        self.clamp_preview_scroll(content_h);
+        self.clamp_preview_scroll(inner_w, content_h);
         self.clamp_preview_horizontal_scroll(inner_w);
+        let visual_rows = preview_rows(
+            &self.preview_lines,
+            self.preview_scroll,
+            inner_w,
+            content_h,
+            self.preview_wrap,
+            self.preview_horizontal_scroll,
+        );
 
         for row in 0..h {
             if row == 0 {
@@ -1440,13 +1467,10 @@ impl ExplorerPopup {
                 surface.fill_region(x + 1, y + row, inner_w, '\u{2500}', &default_style);
                 surface.put_str(x + 1 + inner_w, y + row, "\u{2518}", &default_style);
             } else if has_preview {
-                let line_idx = self.preview_scroll + (row - 1);
                 surface.put_str(x, y + row, "\u{2502}", &default_style);
-                if line_idx < self.preview_lines.len() && (row - 1) < content_h {
-                    let line = &self.preview_lines[line_idx];
-                    let window =
-                        slice_display_window(line, self.preview_horizontal_scroll, inner_w);
-                    if let Some(spans) = self.preview_spans.get(&line_idx) {
+                if let Some(vrow) = visual_rows.get(row - 1) {
+                    let window = vrow.window;
+                    if let Some(spans) = self.preview_spans.get(&vrow.line_idx) {
                         render_highlighted_line_windowed(
                             surface,
                             (y + row, x + 1),
@@ -2172,7 +2196,8 @@ mod tests {
         let cols = 100;
         let rows = 20;
         let content_h = ExplorerPopup::preview_content_height_for_surface(cols, rows).unwrap();
-        let max_scroll = popup.preview_max_scroll(content_h);
+        let content_w = ExplorerPopup::preview_inner_width_for_surface(cols, rows);
+        let max_scroll = popup.preview_max_scroll(content_w, content_h);
 
         for _ in 0..200 {
             let result = popup.handle_mouse_scroll(MouseEventKind::ScrollDown, cols, rows);
@@ -2182,6 +2207,49 @@ mod tests {
 
         popup.handle_key(key(KeyCode::Char('j'))); // ccc.rs
         assert_eq!(popup.preview_scroll, 0);
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn preview_soft_wraps_long_lines_when_wrap_enabled() {
+        let dir = setup("preview_wrap");
+        let long_line = "x".repeat(200);
+        fs::write(dir.join("bbb.txt"), format!("{long_line}\nsecond\n")).unwrap();
+        let mut popup = ExplorerPopup::new_without_worker(dir.clone());
+        popup.handle_key(key(KeyCode::Char('j'))); // bbb.txt
+        assert_eq!(popup.entries[popup.selected].name, "bbb.txt");
+
+        let (cols, rows) = (100, 30);
+        let inner_w = ExplorerPopup::preview_inner_width_for_surface(cols, rows);
+        let expected_rows = 200usize.div_ceil(inner_w);
+        let theme = Theme::dark();
+
+        let preview_rows_text = |popup: &mut ExplorerPopup, wrap: bool| {
+            let mut surface = Surface::new(cols, rows);
+            popup.render_overlay(&mut surface, &theme, wrap);
+            let (popup_w, popup_h) = ExplorerPopup::popup_size(cols, rows);
+            let offset_x = (cols - popup_w) / 2;
+            let offset_y = (rows - popup_h) / 2;
+            let left_w = (popup_w - 2) / 2;
+            let text_x = offset_x + left_w + 2 + 1;
+            (1..=expected_rows + 1)
+                .map(|r| {
+                    (0..inner_w)
+                        .map(|c| surface.get(text_x + c, offset_y + r).symbol.clone())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let wrapped = preview_rows_text(&mut popup, true);
+        for row in &wrapped[..expected_rows - 1] {
+            assert_eq!(row.trim_end(), "x".repeat(inner_w));
+        }
+        assert!(wrapped[expected_rows].starts_with("second"));
+
+        let unwrapped = preview_rows_text(&mut popup, false);
+        assert!(unwrapped[1].starts_with("second"));
 
         cleanup(&dir);
     }

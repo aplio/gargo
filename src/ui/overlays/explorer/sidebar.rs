@@ -26,6 +26,8 @@ use crate::ui::shared::file_browser::{
 use crate::ui::shared::filtering::fuzzy_match;
 use crate::ui::text::{slice_display_window, truncate_to_width};
 use crate::ui::text_input::delete_prev_word_input;
+
+use super::preview_wrap::{preview_max_scroll, preview_rows};
 use crate::ui::views::text_view::{git_gutter_style, render_highlighted_line_windowed};
 
 const PREVIEW_MAX_LINES: usize = 500;
@@ -800,6 +802,7 @@ impl Explorer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_preview(
         &mut self,
         surface: &mut Surface,
@@ -808,6 +811,7 @@ impl Explorer {
         width: usize,
         height: usize,
         theme: &Theme,
+        wrap: bool,
     ) {
         self.pending_image_request = None;
         if width == 0 || height == 0 {
@@ -890,12 +894,6 @@ impl Explorer {
             self.preview_target_line = None;
         }
 
-        // Clamp vertical scroll.
-        let max_vscroll = self.preview_lines.len().saturating_sub(body_h);
-        if self.preview_scroll > max_vscroll {
-            self.preview_scroll = max_vscroll;
-        }
-
         let highlight_enabled = self.preview_kind == PreviewKind::File;
 
         // Branch-compare previews reserve a git-gutter lane (marker + pad) on
@@ -909,21 +907,47 @@ impl Explorer {
         let text_x = x + gutter_w;
         let text_w = width.saturating_sub(gutter_w);
 
+        // Clamp vertical scroll (in logical lines; wrapped lines take more rows).
+        let max_vscroll = preview_max_scroll(&self.preview_lines, text_w, body_h, wrap);
+        if self.preview_scroll > max_vscroll {
+            self.preview_scroll = max_vscroll;
+        }
+
+        let visual_rows = preview_rows(
+            &self.preview_lines,
+            self.preview_scroll,
+            text_w,
+            body_h,
+            wrap,
+            self.preview_horizontal_scroll,
+        );
+
+        let mut prev_line_idx = None;
         for row in 0..body_h {
-            let line_idx = self.preview_scroll + row;
             let screen_row = body_y + row;
-            if line_idx < self.preview_lines.len() {
+            if let Some(vrow) = visual_rows.get(row) {
+                let line_idx = vrow.line_idx;
+                // Continuation rows of a wrapped line leave the gutter blank.
+                let first_row_of_line = prev_line_idx != Some(line_idx);
+                prev_line_idx = Some(line_idx);
                 if gutter_w > 0 {
-                    if let Some(status) = self.preview_gutter.get(&line_idx) {
-                        let symbol = status.gutter_symbol().to_string();
-                        surface.put_str(x, screen_row, &symbol, &git_gutter_style(status, theme));
-                    } else {
-                        surface.put_str(x, screen_row, " ", &default_style);
+                    match self.preview_gutter.get(&line_idx) {
+                        Some(status) if first_row_of_line => {
+                            let symbol = status.gutter_symbol().to_string();
+                            surface.put_str(
+                                x,
+                                screen_row,
+                                &symbol,
+                                &git_gutter_style(status, theme),
+                            );
+                        }
+                        _ => {
+                            surface.put_str(x, screen_row, " ", &default_style);
+                        }
                     }
                     surface.put_str(x + 1, screen_row, " ", &default_style);
                 }
-                let line = &self.preview_lines[line_idx];
-                let window = slice_display_window(line, self.preview_horizontal_scroll, text_w);
+                let window = vrow.window;
                 if highlight_enabled && let Some(spans) = self.preview_spans.get(&line_idx) {
                     render_highlighted_line_windowed(
                         surface,
@@ -2649,7 +2673,7 @@ mod tests {
 
         let theme = Theme::dark();
         let mut surface = Surface::new(60, 22);
-        explorer.render_preview(&mut surface, 0, 0, 60, 22, &theme);
+        explorer.render_preview(&mut surface, 0, 0, 60, 22, &theme, false);
 
         let body_h = 21; // height minus the title row
         assert_eq!(explorer.preview_scroll, target - body_h / 3);
@@ -2695,7 +2719,7 @@ mod tests {
 
         let theme = Theme::dark();
         let mut surface = Surface::new(40, 10);
-        explorer.render_preview(&mut surface, 0, 0, 40, 10, &theme);
+        explorer.render_preview(&mut surface, 0, 0, 40, 10, &theme, false);
 
         // preview_target_line = 1 → scroll = 0; body starts on row 1, so file
         // line i renders on screen row 1 + i.
@@ -2704,6 +2728,40 @@ mod tests {
         assert_eq!(surface.get(0, 6).symbol, "▍"); // line6: added
         // Text shifts right past the 2-cell gutter lane.
         assert_eq!(surface.get(2, 1).symbol, "l");
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn file_preview_soft_wraps_when_wrap_enabled() {
+        let dir = setup("preview_wrap");
+        fs::write(
+            dir.join("long.txt"),
+            format!("{}\nsecond\n", "x".repeat(25)),
+        )
+        .unwrap();
+        let mut explorer = Explorer::new(dir.clone(), &dir, &HashMap::new());
+        explorer.select_by_name("long.txt");
+        explorer.set_preview_mode(true);
+        wait_for_preview(&mut explorer);
+
+        let theme = Theme::dark();
+        let width = 10;
+        let mut surface = Surface::new(width, 8);
+        explorer.render_preview(&mut surface, 0, 0, width, 8, &theme, true);
+        // Row 0 is the title; the 25-char line spans rows 1..=3.
+        assert_eq!(surface_row_text(&surface, 1, width), "x".repeat(10));
+        assert_eq!(surface_row_text(&surface, 2, width), "x".repeat(10));
+        assert_eq!(
+            surface_row_text(&surface, 3, width).trim_end(),
+            "x".repeat(5)
+        );
+        assert_eq!(surface_row_text(&surface, 4, width).trim_end(), "second");
+
+        let mut surface = Surface::new(width, 8);
+        explorer.render_preview(&mut surface, 0, 0, width, 8, &theme, false);
+        assert_eq!(surface_row_text(&surface, 1, width), "x".repeat(10));
+        assert_eq!(surface_row_text(&surface, 2, width).trim_end(), "second");
 
         cleanup(&dir);
     }
@@ -2752,7 +2810,7 @@ mod tests {
         let theme = Theme::dark();
         let width = 61;
         let mut surface = Surface::new(width, 10);
-        explorer.render_preview(&mut surface, 0, 0, width, 10, &theme);
+        explorer.render_preview(&mut surface, 0, 0, width, 10, &theme, false);
 
         let title = surface_row_text(&surface, 0, width);
         assert!(title.contains("PREVIEW[split]"), "title: {title:?}");
@@ -2777,7 +2835,7 @@ mod tests {
         explorer.toggle_preview_split();
         assert!(!explorer.preview_split_enabled());
         let mut surface = Surface::new(width, 10);
-        explorer.render_preview(&mut surface, 0, 0, width, 10, &theme);
+        explorer.render_preview(&mut surface, 0, 0, width, 10, &theme, false);
         assert_eq!(surface.get(0, 2).symbol, "▍");
         let inline_row = surface_row_text(&surface, 2, width);
         assert!(inline_row.contains("new-two"), "{inline_row:?}");
@@ -2820,7 +2878,7 @@ mod tests {
         let theme = Theme::dark();
         let width = 81; // left 40 | divider | right 40
         let mut surface = Surface::new(width, 12);
-        explorer.render_preview(&mut surface, 0, 0, width, 12, &theme);
+        explorer.render_preview(&mut surface, 0, 0, width, 12, &theme, false);
 
         // Screen row 1 = context row (`fn alpha() {}` on both sides), row 2 =
         // change row. Both sides detected Rust, so tokens carry syntax

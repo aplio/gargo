@@ -84,6 +84,7 @@ impl Compositor {
                     editor_w,
                     editor_h,
                     ctx.theme,
+                    ctx.config.wrap,
                 );
                 explorer_image_request = explorer.take_pending_image_request();
             } else {
@@ -278,7 +279,8 @@ impl Compositor {
         }
 
         if let Some(ref mut explorer_popup) = self.explorer_popup {
-            let cursor = explorer_popup.render_overlay(&mut self.current, ctx.theme);
+            let cursor =
+                explorer_popup.render_overlay(&mut self.current, ctx.theme, ctx.config.wrap);
 
             draw_diff(&self.previous, &self.current, stdout)?;
 

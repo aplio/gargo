@@ -26,6 +26,9 @@ impl Document {
             git_gutter: HashMap::new(),
             cached_status_bar_path,
             version: 0,
+            lsp_inlay_hints: Vec::new(),
+            lsp_document_highlights: Vec::new(),
+            lsp_document_colors: Vec::new(),
         }
     }
 
@@ -103,6 +106,9 @@ impl Document {
         self.pending_edits.clear();
         self.history = History::new();
         self.selections = vec![None];
+        self.lsp_inlay_hints.clear();
+        self.lsp_document_highlights.clear();
+        self.lsp_document_colors.clear();
         Ok(format!("Reloaded {}", path.display()))
     }
 }

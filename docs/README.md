@@ -282,6 +282,12 @@ Markdown link completion hover is rendered as a borderless candidate list near t
 - `Up` / `Down` for previous/next candidate
 - `Enter` to apply selection
 - `Esc` to close
+When an accepted LSP snippet has active tabstops, `Tab` / `Shift+Tab` move those
+tabstops instead; arrows or `Ctrl+n` / `Ctrl+p` remain available for a candidate
+surface. A non-empty LSP completion list replaces Markdown link candidates, while
+an empty LSP result leaves the Markdown fallback available. Opening a modal
+palette (including the tree-sitter symbol picker) clears transient completion
+surfaces so they cannot reappear stale after the palette closes.
 Hover rows use a subtle gray background so the overlay is visible against editor content.
 The colors can be customized with `[theme.ui]` keys.
 
@@ -337,7 +343,9 @@ Recent project popup behavior:
 
 Tree-sitter is used for incremental parsing. Each buffer has its own parser and syntax tree. On edit, only the changed subtree is re-parsed. During rendering, highlight queries are run only over visible lines.
 
-Supported languages: Rust, JavaScript, TypeScript, TSX, Python, Go, C, JSON, TOML, Markdown.
+Supported languages include Rust, JavaScript/JSX, TypeScript/TSX, Java,
+Python, Go, C/C++, PHP, Ruby, Bash, HTML, CSS, JSON, TOML, YAML, XML,
+Markdown, and Diff.
 
 Themes are configurable in `config.toml`:
 
@@ -406,6 +414,60 @@ The LSP plugin spawns language server processes and communicates over stdin/stdo
 
 - Default mode is on-demand start: servers are configured at startup, but process start is deferred until a matching file is activated or a command needs that server.
 - Optional eager mode starts configured servers during plugin initialization.
+- Language servers are external executables. Gargo does not download them or
+  infer executable commands from project files.
+- The client stores negotiated capabilities and routes requests only to capable
+  servers. It supports completion, signature help, hover, definition/
+  declaration/type-definition/implementation, references, push diagnostics,
+  document/range formatting, rename, code actions, symbols, inlay hints, and
+  cursor-scoped document highlights as user-visible vertical slices.
+- Push diagnostics retain their full UTF-16 range, document version, code,
+  source, tags, related information, opaque data, and originating server.
+  Versioned stale publications are ignored; multiple servers merge and clear
+  independently. Ranges are underlined, severity is marked in the gutter,
+  cursor messages include source/code, and `g]`/`g[` navigate while `gq`/`gQ`
+  open document/workspace pickers.
+- Completion is available manually with `Ctrl-Space` in Insert mode and is
+  also requested after identifier or advertised trigger characters. The popup
+  applies UTF-16 text edits, additional edits, and basic snippets. Candidates
+  that support `completionItem/resolve` are resolved through their originating
+  server on selection (or before an immediate accept), with stale position and
+  candidate identities rejected. Incomplete results are re-requested with
+  trigger kind 3 on the next input change, including multiple incomplete
+  servers. Incomplete completion sessions are cleared on explicit dismissal,
+  cursor-only movement, mode exit, and server restart; other capable servers
+  are refreshed normally so a trigger-kind-3 retry does not drop their merged
+  contribution. Accepted snippets select numbered placeholders in order;
+  `Tab`/`Shift-Tab` navigate through them to `$0`, and ordinary edits keep
+  repeated occurrences of the active placeholder synchronized. Choice syntax
+  safely uses its first value for now, while variables and transforms remain
+  literal until their evaluation semantics are implemented.
+- Document highlights refresh automatically after active cursor movement and
+  can also be requested or toggled from the palette. Multi-server text/read/
+  write ranges merge deterministically, are position/generation gated, and
+  clear on edits, path changes, buffer close, or disable.
+- Opt-in `[lsp] format_on_save = true` intercepts `Ctrl-S`, waits for document
+  formatting, validates the original URI/editor generation, applies the edit,
+  and only then writes once. Per-request tokens keep simultaneous manual
+  formatting responses separate. Unsupported formatters, RPC errors, server stops,
+  and request timeouts still save the unformatted buffer; edits, path changes,
+  buffer switches, or closes cancel a stale pending save. Save As and ordered
+  code-actions-on-save are not part of this workflow yet. Normal quit is
+  refused while a format/save is pending or any buffer is dirty; force quit
+  retains its explicit discard behavior.
+- Language IDs are explicit, and each process is keyed by ordered server
+  definition plus a workspace-bounded marker root. This allows distinct
+  monorepo packages and deterministic multi-server routing.
+- The remaining Helix-parity work includes interactive snippet choices and
+  variable/transform evaluation, cancellation, workspace runtime settings and
+  watched-file registration/notifications, workspace pull diagnostics, Save As
+  formatting, code-actions-on-save, resource operations, and a consent policy
+  for server-initiated workspace edits. Call/type hierarchy remains post-parity.
+
+The pinned Helix comparison, current status, dependency-ordered task plan,
+Java/JavaScript installation steps, configuration examples, commands, and
+security boundary are maintained in [LSP parity audit and implementation
+plan](lsp-parity.md).
 
 ### Diff Server
 
@@ -460,6 +522,15 @@ GitHub Preview plugin still detaches follow mode when browser navigation moves t
   - `[performance.lsp] start_mode = "on_demand" | "eager"`
 - `[theme]` -- preset (`ansi_dark` / `ansi_light` / `gargo_dark` / `gargo_light` / `gargo_dim` / `gargo_contrast` / `gargo_sepia`), capture overrides, and `[theme.ui]` role overrides
 - `[lsp]` -- language server definitions
+  - `format_on_save = true | false` (default `false`) formats before ordinary
+    `Ctrl-S`; it does not currently intercept Save As
+  - `[[lsp.servers]]`: ordered server entries with `id`, `command`, `args`,
+    `languages`, and optional compatibility `root`
+  - advanced schema fields: `initialization_options`, `environment`,
+    `timeout_secs`, and `required_root_patterns`
+- `~/.config/gargo/languages.toml` -- user-only language/server catalog
+  overrides; project-local executable overrides are intentionally not loaded
+  for security
 - `[plugins]` -- enabled plugins
 
 Runtime command toggles:

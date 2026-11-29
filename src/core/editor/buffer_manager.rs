@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 impl Editor {
     /// Reset transient search state when the active buffer changes. Pattern
@@ -37,6 +38,28 @@ impl Editor {
 
     pub fn buffer_by_id(&self, id: BufferId) -> Option<&Document> {
         self.documents.iter().find(|doc| doc.id == id)
+    }
+
+    pub fn buffer_by_id_mut(&mut self, id: BufferId) -> Option<&mut Document> {
+        self.documents.iter_mut().find(|doc| doc.id == id)
+    }
+
+    pub fn buffer_by_path(&self, path: &Path) -> Option<&Document> {
+        self.documents.iter().find(|document| {
+            document
+                .file_path
+                .as_deref()
+                .is_some_and(|document_path| paths_refer_to_same_file(document_path, path))
+        })
+    }
+
+    pub fn buffer_by_path_mut(&mut self, path: &Path) -> Option<&mut Document> {
+        self.documents.iter_mut().find(|document| {
+            document
+                .file_path
+                .as_deref()
+                .is_some_and(|document_path| paths_refer_to_same_file(document_path, path))
+        })
     }
 
     pub fn buffer_count(&self) -> usize {
@@ -90,6 +113,28 @@ impl Editor {
         self.active_index = self.documents.len() - 1;
         self.on_buffer_switch();
         self.push_active_to_mru();
+    }
+
+    /// Return an existing file-backed document or load one without changing
+    /// the active buffer. This is used by atomic multi-file edit application:
+    /// all targets are validated first, then unopened files become ordinary
+    /// dirty buffers rather than being written to disk behind the user.
+    pub fn ensure_file_buffer(&mut self, path: &Path) -> DocumentId {
+        if let Some(document) = self.buffer_by_path(path) {
+            return document.id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let path_text = path.to_string_lossy();
+        let mut document = Document::from_file(id, &path_text);
+        document.git_gutter = git_diff_line_status(&path_text);
+        if let Some(language) = self.language_registry.detect_by_extension(&path_text) {
+            self.highlight_manager
+                .register_buffer(id, &document.rope, language);
+            self.language_names.insert(id, language.name);
+        }
+        self.documents.push(document);
+        id
     }
 
     pub fn next_buffer(&mut self) {
@@ -231,4 +276,22 @@ impl Editor {
             false
         }
     }
+}
+
+fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    let normalize = |path: &Path| {
+        path.canonicalize().unwrap_or_else(|_| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(path)
+            }
+        })
+    };
+    normalize(left) == normalize(right)
 }

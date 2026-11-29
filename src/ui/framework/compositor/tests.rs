@@ -15,6 +15,23 @@ fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
+fn lsp_completion_context() -> crate::core::lsp_types::LspCompletionContext {
+    crate::core::lsp_types::LspCompletionContext {
+        uri: "file:///workspace/main.ts".to_string(),
+        generation: 3,
+        line: 1,
+        character_utf16: 4,
+    }
+}
+
+fn lsp_completion_item(label: &str) -> crate::core::lsp_types::LspCompletionItem {
+    crate::core::lsp_types::LspCompletionItem {
+        label: label.to_string(),
+        insert_text: Some(label.to_string()),
+        ..crate::core::lsp_types::LspCompletionItem::default()
+    }
+}
+
 fn mouse(kind: MouseEventKind) -> MouseEvent {
     mouse_at(kind, 0, 0)
 }
@@ -129,6 +146,192 @@ fn popup_intercepts_all_keys() {
     }
 
     cleanup(&dir);
+}
+
+#[test]
+fn lsp_completion_supersedes_markdown_paths_but_empty_lsp_keeps_the_fallback() {
+    let registry = CommandRegistry::new();
+    let lang_registry = LanguageRegistry::new();
+    let config = Config::default();
+    let key_state = KeyState::Normal;
+
+    let mut comp = Compositor::new();
+    comp.set_markdown_link_hover_candidates(vec!["guide.md".to_string()]);
+    comp.set_lsp_completion_items(
+        lsp_completion_context(),
+        vec![lsp_completion_item("globalThis")],
+    );
+
+    assert!(comp.is_lsp_completion_active());
+    assert!(matches!(
+        comp.handle_key(
+            key(KeyCode::Enter),
+            &registry,
+            &lang_registry,
+            &config,
+            &key_state,
+        ),
+        EventResult::Action(Action::App(AppAction::Integration(
+            crate::input::action::IntegrationAction::ApplyLspCompletion { .. }
+        )))
+    ));
+
+    let mut comp = Compositor::new();
+    comp.set_markdown_link_hover_candidates(vec!["guide.md".to_string()]);
+    comp.set_lsp_completion_items(lsp_completion_context(), Vec::new());
+    assert!(!comp.is_lsp_completion_active());
+    assert_eq!(
+        comp.handle_key(
+            key(KeyCode::Enter),
+            &registry,
+            &lang_registry,
+            &config,
+            &key_state,
+        ),
+        EventResult::Action(Action::App(AppAction::Integration(
+            crate::input::action::IntegrationAction::ApplyMarkdownLinkCompletion {
+                candidate: "guide.md".to_string(),
+            },
+        )))
+    );
+}
+
+#[test]
+fn ctrl_space_and_typing_pass_through_cursor_completion_surfaces() {
+    let registry = CommandRegistry::new();
+    let lang_registry = LanguageRegistry::new();
+    let config = Config::default();
+    let mut key_state = KeyState::Normal;
+    let ctrl_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL);
+
+    let mut comp = Compositor::new();
+    comp.set_markdown_link_hover_candidates(vec!["guide.md".to_string()]);
+    assert!(matches!(
+        comp.handle_key(ctrl_space, &registry, &lang_registry, &config, &key_state,),
+        EventResult::Ignored
+    ));
+    assert_eq!(
+        crate::input::keymap::resolve(
+            ctrl_space,
+            &mut key_state,
+            &crate::core::mode::Mode::Insert,
+            false,
+        ),
+        Action::App(AppAction::Integration(
+            crate::input::action::IntegrationAction::RunPluginCommand {
+                id: "lsp.completion".to_string(),
+            },
+        ))
+    );
+
+    comp.set_lsp_completion_items(
+        lsp_completion_context(),
+        vec![lsp_completion_item("globalThis")],
+    );
+    assert!(matches!(
+        comp.handle_key(
+            key(KeyCode::Char('x')),
+            &registry,
+            &lang_registry,
+            &config,
+            &key_state,
+        ),
+        EventResult::Ignored
+    ));
+}
+
+#[test]
+fn snippet_tabstops_take_tab_priority_over_completion_surfaces() {
+    let registry = CommandRegistry::new();
+    let lang_registry = LanguageRegistry::new();
+    let config = Config::default();
+    let key_state = KeyState::Normal;
+
+    let mut comp = Compositor::new();
+    comp.set_lsp_completion_items(
+        lsp_completion_context(),
+        vec![lsp_completion_item("alpha"), lsp_completion_item("beta")],
+    );
+    assert!(matches!(
+        comp.handle_key_with_snippet_tabstops(
+            key(KeyCode::Tab),
+            &registry,
+            &lang_registry,
+            &config,
+            &key_state,
+            true,
+        ),
+        EventResult::Ignored
+    ));
+    assert!(comp.is_lsp_completion_active());
+
+    comp.close_lsp_completion();
+    comp.set_markdown_link_hover_candidates(vec!["alpha.md".to_string(), "beta.md".to_string()]);
+    assert!(matches!(
+        comp.handle_key_with_snippet_tabstops(
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            &registry,
+            &lang_registry,
+            &config,
+            &key_state,
+            true,
+        ),
+        EventResult::Ignored
+    ));
+    // The path popup did not consume BackTab and therefore kept its first
+    // selection while the key proceeds to snippet navigation in the app.
+    assert_eq!(
+        comp.handle_key(
+            key(KeyCode::Enter),
+            &registry,
+            &lang_registry,
+            &config,
+            &key_state,
+        ),
+        EventResult::Action(Action::App(AppAction::Integration(
+            crate::input::action::IntegrationAction::ApplyMarkdownLinkCompletion {
+                candidate: "alpha.md".to_string(),
+            },
+        )))
+    );
+}
+
+#[test]
+fn opening_tree_sitter_symbol_palette_drops_insert_completion_state() {
+    let mut comp = Compositor::new();
+    let context = lsp_completion_context();
+    comp.set_lsp_completion_items(context.clone(), vec![lsp_completion_item("alpha")]);
+    assert!(comp.is_lsp_completion_active());
+
+    let dismissed = comp.push_palette(crate::ui::overlays::palette::Palette::new_symbol_picker(
+        vec![(
+            "main [function]  1:1".to_string(),
+            0,
+            0,
+            vec!["    1 | fn main() {}".to_string()],
+        )],
+    ));
+    assert_eq!(dismissed, Some(context));
+    assert!(!comp.is_lsp_completion_active());
+    // An in-flight completion result delivered while the symbol palette owns
+    // the UI must not be retained behind it.
+    comp.set_lsp_completion_items(lsp_completion_context(), vec![lsp_completion_item("late")]);
+    assert!(!comp.is_lsp_completion_active());
+    assert!(comp.pop_palette().is_some());
+
+    let registry = CommandRegistry::new();
+    let lang_registry = LanguageRegistry::new();
+    let config = Config::default();
+    assert!(matches!(
+        comp.handle_key(
+            key(KeyCode::Enter),
+            &registry,
+            &lang_registry,
+            &config,
+            &KeyState::Normal,
+        ),
+        EventResult::Ignored
+    ));
 }
 
 #[test]

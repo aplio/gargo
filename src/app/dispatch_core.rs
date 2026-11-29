@@ -6,6 +6,18 @@ impl App {
             self.materialize_scratch_from_home_if_needed();
         }
 
+        if self.lsp_snippet_session.is_some() {
+            if !self.lsp_snippet_session_is_current() {
+                self.cancel_lsp_snippet_session();
+            } else if matches!(action, CoreAction::InsertChar('\t')) {
+                let _ = self.move_lsp_snippet_tabstop(false);
+                return false;
+            } else if matches!(action, CoreAction::Dedent) {
+                let _ = self.move_lsp_snippet_tabstop(true);
+                return false;
+            }
+        }
+
         let action_for_plugin = action.clone();
         let jump_before = self.editor.current_jump_location();
         let should_record_jump = matches!(
@@ -69,6 +81,31 @@ impl App {
                         self.editor.dot_recorder.record(&action);
                     }
                 }
+            }
+        }
+
+        if self.lsp_snippet_session.is_some() {
+            if self.apply_lsp_snippet_edit(&action) {
+                self.emit_plugin_event(PluginEvent::BufferChanged {
+                    doc_id: self.editor.active_buffer().id,
+                });
+                self.record_recent_project_edit_for_active_buffer();
+                self.queue_active_doc_git_refresh(false);
+                return false;
+            }
+            let preserves_selection_for_normal_edit = matches!(
+                action,
+                CoreAction::InsertChar(_)
+                    | CoreAction::InsertText(_)
+                    | CoreAction::InsertNewline
+                    | CoreAction::DeleteForward
+                    | CoreAction::DeleteBackward
+                    | CoreAction::KillLine
+            );
+            if preserves_selection_for_normal_edit {
+                self.lsp_snippet_session = None;
+            } else if !matches!(action, CoreAction::Noop) {
+                self.cancel_lsp_snippet_session();
             }
         }
 

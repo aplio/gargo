@@ -76,4 +76,6 @@ If the bundle is missing, `cargo build` still succeeds and the editor's asset ro
 ### More docs
 
 - [docs/README.md](docs/README.md) — architecture
+- [docs/lsp-parity.md](docs/lsp-parity.md) — pinned Helix LSP audit, current
+  support, setup, and implementation plan
 - [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) — development workflow and commit message rules

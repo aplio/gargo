@@ -2374,3 +2374,25 @@ fn delete_active_selection_without_selection_is_none() {
     assert_eq!(doc.delete_active_selection(), None);
     assert_eq!(doc.rope.to_string(), "hello\n");
 }
+
+#[test]
+fn edits_immediately_clear_transient_document_highlights() {
+    let mut doc = doc_from_str("value\n");
+    doc.lsp_document_highlights = vec![crate::core::lsp_types::LspDocumentHighlight {
+        range: crate::core::lsp_types::LspRange {
+            start: crate::core::lsp_types::LspPosition {
+                line: 0,
+                character_utf16: 0,
+            },
+            end: crate::core::lsp_types::LspPosition {
+                line: 0,
+                character_utf16: 5,
+            },
+        },
+        kind: crate::core::lsp_types::LspDocumentHighlightKind::Read,
+    }];
+
+    doc.insert_char('x');
+
+    assert!(doc.lsp_document_highlights.is_empty());
+}

@@ -16,6 +16,7 @@ pub mod global_search_index;
 pub mod history;
 pub mod in_editor_diff;
 pub mod lsp;
+pub mod lsp_root;
 pub mod recent_projects;
 pub mod registry;
 pub mod server_shared;

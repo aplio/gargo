@@ -283,7 +283,15 @@ impl Plugin for GargoServerPlugin {
             PluginEvent::BufferSaved { doc_id } => self.on_active_buffer_saved(*doc_id, ctx),
             PluginEvent::Tick
             | PluginEvent::BufferChanged { .. }
-            | PluginEvent::BufferClosed { .. } => Vec::new(),
+            | PluginEvent::LspFormatBeforeSaveRequested { .. }
+            | PluginEvent::BufferPathChanged { .. }
+            | PluginEvent::BufferClosed { .. }
+            | PluginEvent::LspRenameSubmitted { .. }
+            | PluginEvent::LspCodeActionSelected(..)
+            | PluginEvent::LspDocumentLinkSelected(..)
+            | PluginEvent::LspCompletionResolveRequested { .. }
+            | PluginEvent::LspCompletionClosed { .. }
+            | PluginEvent::LspExecuteCommand { .. } => Vec::new(),
         }
     }
 

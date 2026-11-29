@@ -172,8 +172,9 @@ pub struct Editor {
 
 #[derive(Debug, Clone, Default)]
 struct FileDiagnostics {
+    version: Option<i64>,
+    diagnostics: Vec<LspDiagnostic>,
     line_severity: std::collections::HashMap<usize, LspSeverity>,
-    line_message: std::collections::HashMap<usize, String>,
 }
 
 impl Default for Editor {

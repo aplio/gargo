@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use crate::core::mode::Mode;
+use crate::core::{
+    lsp_types::{LspCompletionContext, LspCompletionItem},
+    mode::Mode,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -306,11 +309,36 @@ pub enum WindowAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegrationAction {
-    RunPluginCommand { id: String },
+    RunPluginCommand {
+        id: String,
+    },
     OpenPrUrl(String),
     OpenIssueUrl(String),
-    ApplyMarkdownLinkCompletion { candidate: String },
-    CopyToClipboard { text: String, description: String },
+    ApplyLspCompletion {
+        context: LspCompletionContext,
+        item: Box<LspCompletionItem>,
+    },
+    ResolveLspCompletion {
+        context: LspCompletionContext,
+        item: Box<LspCompletionItem>,
+        accept_after_resolve: bool,
+    },
+    CloseLspCompletion {
+        context: LspCompletionContext,
+    },
+    SubmitLspRename {
+        prompt: Box<crate::core::lsp_types::LspRenamePrompt>,
+        new_name: String,
+    },
+    SelectLspCodeAction(Box<crate::core::lsp_types::LspCodeActionSelection>),
+    SelectLspDocumentLink(Box<crate::core::lsp_types::LspDocumentLinkSelection>),
+    ApplyMarkdownLinkCompletion {
+        candidate: String,
+    },
+    CopyToClipboard {
+        text: String,
+        description: String,
+    },
     ShowMessage(String),
 }
 

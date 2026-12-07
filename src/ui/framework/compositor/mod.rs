@@ -105,6 +105,10 @@ pub struct Compositor {
     /// Windows showing their buffer as rendered Markdown, with each
     /// window's layout cache.
     markdown_previews: std::collections::HashMap<WindowId, crate::ui::markdown::MarkdownCache>,
+    /// Kitty placeholder images painted this frame, waiting to be sent.
+    pending_virtual_images: Vec<crate::ui::markdown::MdImageRef>,
+    /// Placeholder images the terminal already holds, with their cell size.
+    sent_virtual_images: std::collections::HashMap<u32, (u16, u16)>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +149,8 @@ impl Compositor {
             previous: Surface::new(0, 0),
             displayed_image: None,
             markdown_previews: std::collections::HashMap::new(),
+            pending_virtual_images: Vec::new(),
+            sent_virtual_images: std::collections::HashMap::new(),
         }
     }
 

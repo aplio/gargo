@@ -169,6 +169,7 @@ pub struct Explorer {
     /// rendered text (headings, lists, tables...) instead of raw source.
     preview_markdown: bool,
     markdown_cache: crate::ui::markdown::MarkdownCache,
+    pending_virtual_images: Vec<crate::ui::markdown::MdImageRef>,
     /// Split payload of the previewed branch-compare file (aligned rows +
     /// per-side syntax highlights); empty when split mode is off or the
     /// split is unavailable (binary, missing file).
@@ -274,6 +275,7 @@ impl Explorer {
             preview_split: false,
             preview_markdown: true,
             markdown_cache: Default::default(),
+            pending_virtual_images: Vec::new(),
             preview_split_rows: Vec::new(),
             preview_split_left_spans: HashMap::new(),
             preview_split_right_spans: HashMap::new(),
@@ -335,6 +337,7 @@ impl Explorer {
             preview_split: false,
             preview_markdown: true,
             markdown_cache: Default::default(),
+            pending_virtual_images: Vec::new(),
             preview_split_rows: Vec::new(),
             preview_split_left_spans: HashMap::new(),
             preview_split_right_spans: HashMap::new(),
@@ -847,6 +850,7 @@ impl Explorer {
         wrap: bool,
     ) {
         self.pending_image_request = None;
+        self.pending_virtual_images.clear();
         if width == 0 || height == 0 {
             return;
         }
@@ -1047,9 +1051,10 @@ impl Explorer {
         // One column of left padding keeps text off the sidebar border.
         let text_x = x + 1;
         let text_w = width.saturating_sub(1).max(1);
+        let base_dir = self.preview_path.as_deref().and_then(Path::parent);
         let lines = self
             .markdown_cache
-            .get_or_render(&self.preview_lines, text_w, theme);
+            .get_or_render(&self.preview_lines, text_w, theme, base_dir);
         let max_scroll = lines.len().saturating_sub(height);
         if self.preview_scroll > max_scroll {
             self.preview_scroll = max_scroll;
@@ -1061,19 +1066,19 @@ impl Explorer {
             let Some(line) = lines.get(self.preview_scroll + row) else {
                 continue;
             };
-            let mut col = 0usize;
-            for span in &line.spans {
-                if col >= text_w {
-                    break;
-                }
-                let (visible, used) = truncate_to_width(&span.text, text_w - col);
-                surface.put_str(text_x + col, screen_row, visible, &span.style);
-                col += used;
-            }
-            if col < text_w {
-                surface.fill_region(text_x + col, screen_row, text_w - col, ' ', &line.fill);
+            crate::ui::markdown::paint_md_line(surface, text_x, screen_row, text_w, line);
+            if let Some(image) = line.image
+                && !self.pending_virtual_images.contains(&image)
+            {
+                self.pending_virtual_images.push(image);
             }
         }
+    }
+
+    /// Placeholder images painted by the last `render_preview`; the
+    /// compositor makes sure the terminal has each one.
+    pub fn take_virtual_image_refs(&mut self) -> Vec<crate::ui::markdown::MdImageRef> {
+        std::mem::take(&mut self.pending_virtual_images)
     }
 
     /// Render the aligned split rows: base version left, worktree right,

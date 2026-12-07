@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::core::document::Document;
-use crate::ui::markdown::{MarkdownCache, is_markdown_path, row_for_source_line};
+use crate::ui::markdown::{MarkdownCache, is_markdown_path, paint_md_line, row_for_source_line};
 use crate::ui::text::truncate_to_width;
 
 impl Compositor {
@@ -139,8 +139,13 @@ impl Compositor {
             return;
         };
         let content_key = (buffer.id as u64) << 40 ^ buffer.version;
-        let lines =
-            cache.get_or_render_with(content_key, text_w, ctx.theme, || buffer.rope.to_string());
+        let base_dir = buffer
+            .file_path
+            .as_deref()
+            .and_then(std::path::Path::parent);
+        let lines = cache.get_or_render_with(content_key, text_w, ctx.theme, base_dir, || {
+            buffer.rope.to_string()
+        });
 
         // Keep the cursor's block at the cursor's row in the source pane.
         let cursor_line = buffer.cursor_line();
@@ -158,20 +163,41 @@ impl Compositor {
             let Some(line) = lines.get(scroll + row) else {
                 continue;
             };
-            let mut col = 0usize;
-            for span in &line.spans {
-                if col >= text_w {
-                    break;
-                }
-                let (visible, used) = truncate_to_width(&span.text, text_w - col);
-                self.current
-                    .put_str(text_x + col, screen_row, visible, &span.style);
-                col += used;
-            }
-            if col < text_w {
-                self.current
-                    .fill_region(text_x + col, screen_row, text_w - col, ' ', &line.fill);
+            paint_md_line(&mut self.current, text_x, screen_row, text_w, line);
+            if let Some(image) = line.image
+                && !self.pending_virtual_images.contains(&image)
+            {
+                self.pending_virtual_images.push(image);
             }
         }
+    }
+
+    /// Make sure the terminal holds every placeholder image painted this
+    /// frame, at the size it was laid out with. Images are sent once and
+    /// only re-placed when their cell size changes.
+    pub(super) fn flush_virtual_images(&mut self, stdout: &mut impl Write) -> io::Result<()> {
+        for image in std::mem::take(&mut self.pending_virtual_images) {
+            match self.sent_virtual_images.get(&image.id) {
+                Some(&(cols, rows)) if (cols, rows) == (image.cols, image.rows) => {}
+                Some(_) => {
+                    crate::ui::image::place_virtual_image(
+                        stdout, image.id, image.cols, image.rows,
+                    )?;
+                    self.sent_virtual_images
+                        .insert(image.id, (image.cols, image.rows));
+                }
+                None => {
+                    let Some(data) = crate::ui::image::virtual_image_by_id(image.id) else {
+                        continue;
+                    };
+                    crate::ui::image::transmit_virtual_image(
+                        stdout, image.id, image.cols, image.rows, &data,
+                    )?;
+                    self.sent_virtual_images
+                        .insert(image.id, (image.cols, image.rows));
+                }
+            }
+        }
+        Ok(())
     }
 }

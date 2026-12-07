@@ -67,6 +67,10 @@ impl CommandHelper {
                         key: "D".to_string(),
                         description: "Compare branch (buffer)".to_string(),
                     },
+                    KeyBinding {
+                        key: "m".to_string(),
+                        description: "Markdown preview".to_string(),
+                    },
                 ],
             ),
             KeyState::SpaceWindow => (

@@ -27,6 +27,10 @@ pub struct MdSpan {
 pub struct MdLine {
     pub spans: Vec<MdSpan>,
     pub fill: CellStyle,
+    /// 0-based source line this row came from (the start of its block, or
+    /// the exact line inside code blocks and tables). Used to keep a
+    /// preview scrolled in step with the editor cursor.
+    pub src_line: usize,
 }
 
 impl MdLine {
@@ -68,6 +72,7 @@ pub fn render_markdown(
         styles: Styles::new(theme),
         theme,
         langs,
+        src_line: 0,
     };
     r.blocks(root, &[], &[], false, 0);
     // Drop trailing blank rows left by block spacing.
@@ -130,6 +135,8 @@ struct Renderer<'t> {
     styles: Styles,
     theme: &'t Theme,
     langs: &'t LanguageRegistry,
+    /// Source line stamped onto rows as they are pushed.
+    src_line: usize,
 }
 
 fn span(text: impl Into<String>, style: CellStyle) -> MdSpan {
@@ -147,7 +154,11 @@ impl<'t> Renderer<'t> {
     fn push_line(&mut self, prefix: &[MdSpan], mut spans: Vec<MdSpan>, fill: CellStyle) {
         let mut line = prefix.to_vec();
         line.append(&mut spans);
-        self.out.push(MdLine { spans: line, fill });
+        self.out.push(MdLine {
+            spans: line,
+            fill,
+            src_line: self.src_line,
+        });
     }
 
     fn blank(&mut self, prefix: &[MdSpan]) {
@@ -197,7 +208,11 @@ impl<'t> Renderer<'t> {
         tight: bool,
         list_depth: usize,
     ) {
-        let value = node.data.borrow().value.clone();
+        let (value, start_line) = {
+            let ast = node.data.borrow();
+            (ast.value.clone(), ast.sourcepos.start.line)
+        };
+        self.src_line = start_line.saturating_sub(1);
         match value {
             NodeValue::Paragraph => {
                 let runs = self.inlines(node, self.styles.base);
@@ -235,6 +250,10 @@ impl<'t> Renderer<'t> {
                 }
             }
             NodeValue::CodeBlock(cb) => {
+                // Fenced content starts on the line after the opening fence.
+                if cb.fenced {
+                    self.src_line += 1;
+                }
                 self.code_block(&cb.info, &cb.literal, first, rest);
             }
             NodeValue::HtmlBlock(h) => {
@@ -370,7 +389,9 @@ impl<'t> Renderer<'t> {
             .saturating_sub(1)
             .max(1);
         let mut pfx = first;
+        let first_src = self.src_line;
         for (idx, line) in text.split('\n').enumerate() {
+            self.src_line = first_src + idx;
             let runs = self.highlighted_runs(line, spans.get(&idx), bg);
             for chunk in hard_wrap(&runs, avail) {
                 let mut row = vec![span(" ", bg)];
@@ -430,8 +451,11 @@ impl<'t> Renderer<'t> {
         rest: &[MdSpan],
     ) {
         let mut rows: Vec<(bool, Vec<Vec<MdSpan>>)> = Vec::new();
+        let mut row_lines: Vec<usize> = Vec::new();
+        let table_line = self.src_line;
         for row in node.children() {
             let header = matches!(row.data.borrow().value, NodeValue::TableRow(true));
+            row_lines.push(row.data.borrow().sourcepos.start.line.saturating_sub(1));
             let base = if header {
                 CellStyle {
                     bold: true,
@@ -481,6 +505,7 @@ impl<'t> Renderer<'t> {
         self.push_line(pfx, rule_line("┌", "┬", "┐", &widths), CellStyle::default());
         pfx = rest;
         for (ri, (header, cells)) in rows.iter().enumerate() {
+            self.src_line = row_lines.get(ri).copied().unwrap_or(table_line);
             let mut line = vec![span("│", border)];
             for (i, w) in widths.iter().enumerate() {
                 line.push(span(" ", self.styles.base));
@@ -789,6 +814,17 @@ fn shrink_widths(widths: &mut [usize], budget: usize) {
     }
 }
 
+/// Index of the rendered row that shows source line `line` (0-based): the
+/// first row of the nearest block starting at or before it. Rows are in
+/// source order.
+pub fn row_for_source_line(lines: &[MdLine], line: usize) -> usize {
+    let end = lines.partition_point(|l| l.src_line <= line);
+    let Some(prev) = end.checked_sub(1).map(|i| lines[i].src_line) else {
+        return 0;
+    };
+    lines.partition_point(|l| l.src_line < prev)
+}
+
 /// Cache of rendered rows for one document at one width.
 #[derive(Default)]
 pub struct MarkdownCache {
@@ -806,10 +842,23 @@ impl MarkdownCache {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         src_lines.hash(&mut h);
-        let key = (h.finish(), width);
+        self.get_or_render_with(h.finish(), width, theme, || src_lines.join("\n"))
+    }
+
+    /// Like [`MarkdownCache::get_or_render`] for callers that already have a
+    /// cheap content key (e.g. a document id + edit version); `src` is only
+    /// called on a miss.
+    pub fn get_or_render_with(
+        &mut self,
+        content_key: u64,
+        width: usize,
+        theme: &Theme,
+        src: impl FnOnce() -> String,
+    ) -> &[MdLine] {
+        let key = (content_key, width);
         if self.key != Some(key) {
             let langs = LanguageRegistry::new();
-            self.lines = render_markdown(&src_lines.join("\n"), width, theme, &langs);
+            self.lines = render_markdown(&src(), width, theme, &langs);
             self.key = Some(key);
         }
         &self.lines
@@ -957,6 +1006,33 @@ mod tests {
     fn thematic_break_spans_width() {
         let rows = render("a\n\n---\n\nb", 5);
         assert_eq!(rows, vec!["a", "", "─────", "", "b"]);
+    }
+
+    #[test]
+    fn rows_map_back_to_source_lines() {
+        let theme = Theme::dark();
+        let langs = LanguageRegistry::new();
+        let src = "# T\n\npara\n\n```\na\nb\n```\n\n| x |\n|---|\n| y |\n";
+        let lines = render_markdown(src, 30, &theme, &langs);
+        let at = |text: &str| {
+            lines
+                .iter()
+                .find(|l| l.text().contains(text))
+                .unwrap_or_else(|| panic!("{text:?}"))
+                .src_line
+        };
+        assert_eq!(at("T"), 0);
+        assert_eq!(at("para"), 2);
+        assert_eq!(at(" a"), 5);
+        assert_eq!(at(" b"), 6);
+        assert_eq!(at("│ y"), 11);
+        let b_row = lines.iter().position(|l| l.text() == " b").unwrap();
+        assert_eq!(row_for_source_line(&lines, 6), b_row);
+        // A line inside a block maps to that block's last row before it.
+        assert_eq!(
+            row_for_source_line(&lines, 3),
+            row_for_source_line(&lines, 2)
+        );
     }
 
     #[test]

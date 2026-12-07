@@ -195,6 +195,7 @@ pub fn resolve(key: KeyEvent, state: &mut KeyState, mode: &Mode, is_recording: b
             KeyCode::Char('D') => app(AppAction::Workspace(
                 WorkspaceAction::OpenBranchComparePicker,
             )),
+            KeyCode::Char('m') => app(AppAction::Workspace(WorkspaceAction::ToggleMarkdownPreview)),
             _ => core(CoreAction::Noop),
         };
     }

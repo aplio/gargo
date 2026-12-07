@@ -37,4 +37,5 @@ run_test overlay_preview_scroll_e2e
 run_test branch_compare_gutter_e2e
 run_test branch_compare_split_e2e
 run_test explorer_markdown_preview_e2e
+run_test markdown_live_preview_e2e
 run_test render_snapshot_e2e

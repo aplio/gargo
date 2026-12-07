@@ -256,6 +256,9 @@ pub enum WorkspaceAction {
     },
     ToggleBranchCompareSplitPreview,
     ToggleHiddenFiles,
+    /// Open (or close) a rendered Markdown preview of the active buffer in
+    /// a split to the right.
+    ToggleMarkdownPreview,
     /// Open the theme chooser (live preview while moving the selection).
     OpenThemePicker,
     /// Apply a preset for preview only; leaves `[theme] preset` alone so

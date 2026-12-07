@@ -610,6 +610,17 @@ pub fn register_builtins(registry: &mut CommandRegistry) {
     });
 
     registry.register(CommandEntry {
+        id: "markdown.toggle_preview".into(),
+        label: "Toggle Markdown Preview".into(),
+        category: Some("Markdown".into()),
+        action: Box::new(|_editor| {
+            CommandEffect::Action(Action::App(AppAction::Workspace(
+                WorkspaceAction::ToggleMarkdownPreview,
+            )))
+        }),
+    });
+
+    registry.register(CommandEntry {
         id: "explorer.popup".into(),
         label: "Open Explorer (Big)".into(),
         category: Some("Explorer".into()),

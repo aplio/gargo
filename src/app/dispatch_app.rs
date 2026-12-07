@@ -939,6 +939,34 @@ impl App {
                     if show { "shown" } else { "hidden" }
                 ));
             }
+            AppAction::Workspace(WorkspaceAction::ToggleMarkdownPreview) => {
+                self.flush_insert_transaction_if_active();
+                self.sync_focused_window_to_active_buffer();
+                let buffer = self.editor.active_buffer();
+                let is_markdown = buffer
+                    .file_path
+                    .as_deref()
+                    .is_none_or(crate::ui::markdown::is_markdown_path);
+                let buffer_id = buffer.id;
+                let (cols, rows) = self.layout_dims();
+                if !is_markdown && !self.compositor.focused_window_is_markdown_preview() {
+                    self.editor.message = Some("Markdown preview: not a Markdown file".to_string());
+                } else {
+                    match self
+                        .compositor
+                        .toggle_markdown_preview(buffer_id, cols, rows)
+                    {
+                        Ok(open) => {
+                            self.sync_active_buffer_to_focused_window();
+                            self.editor.message = Some(format!(
+                                "Markdown preview: {}",
+                                if open { "on" } else { "off" }
+                            ));
+                        }
+                        Err(msg) => self.editor.message = Some(msg),
+                    }
+                }
+            }
             AppAction::Workspace(WorkspaceAction::ToggleBranchCompareSplitPreview) => {
                 match self.compositor.explorer_mut() {
                     Some(explorer) if explorer.is_branch_compare() => {

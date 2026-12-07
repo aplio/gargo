@@ -43,6 +43,7 @@ use crate::ui::views::text_view::TextView;
 
 mod actions;
 mod input;
+mod markdown_preview;
 mod overlays;
 mod rendering;
 mod search_bar;
@@ -101,6 +102,9 @@ pub struct Compositor {
     current: Surface,
     previous: Surface,
     displayed_image: Option<DisplayedImage>,
+    /// Windows showing their buffer as rendered Markdown, with each
+    /// window's layout cache.
+    markdown_previews: std::collections::HashMap<WindowId, crate::ui::markdown::MarkdownCache>,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +144,7 @@ impl Compositor {
             current: Surface::new(0, 0),
             previous: Surface::new(0, 0),
             displayed_image: None,
+            markdown_previews: std::collections::HashMap::new(),
         }
     }
 

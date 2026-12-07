@@ -376,6 +376,7 @@ impl Compositor {
         let Some(area) = self.editor_rect_for_dims(ctx.cols, ctx.rows) else {
             return;
         };
+        self.prune_markdown_previews();
         let layout = self.window_manager.layout(area);
         let focused_window = self.window_manager.focused_window_id();
         let active_buffer_id = ctx.editor.active_buffer().id;
@@ -384,6 +385,11 @@ impl Compositor {
             let Some(buffer) = ctx.editor.buffer_by_id(pane.buffer_id) else {
                 continue;
             };
+            if self.is_markdown_preview_window(pane.window_id) && Self::previews_as_markdown(buffer)
+            {
+                self.render_markdown_preview_pane(ctx, pane.window_id, buffer, pane.rect);
+                continue;
+            }
             let is_focused = pane.window_id == focused_window;
             let show_home = ctx.home_screen_active && is_focused && buffer.id == active_buffer_id;
             let show_search = is_focused && buffer.id == active_buffer_id;
@@ -464,6 +470,11 @@ impl Compositor {
         let area = self.editor_rect_for_dims(ctx.cols, ctx.rows)?;
         let focused = self.window_manager.focused_pane(area)?;
         let buffer = ctx.editor.buffer_by_id(focused.buffer_id)?;
+        if self.is_markdown_preview_window(focused.window_id) && Self::previews_as_markdown(buffer)
+        {
+            // Rendered text has no editable positions; hide the cursor.
+            return None;
+        }
         let show_home = ctx.home_screen_active && buffer.id == ctx.editor.active_buffer().id;
         self.text_view
             .cursor_for_buffer(ctx, buffer, focused.rect, show_home)

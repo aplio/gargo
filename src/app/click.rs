@@ -49,6 +49,10 @@ impl App {
         if pane.buffer_id != buffer_id {
             return;
         }
+        // Rendered Markdown rows don't map to source positions.
+        if self.compositor.is_markdown_preview_window(pane.window_id) {
+            return;
+        }
 
         // Focus the clicked pane / buffer if it's not already active.
         let switched = self.editor.active_buffer().id != buffer_id;

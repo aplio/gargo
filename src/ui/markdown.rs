@@ -1,0 +1,968 @@
+//! Render Markdown into styled terminal rows (ANSI cell attributes only).
+//!
+//! The output is pure data, so callers (the explorer preview today) only paint
+//! the rows. Layout is width-dependent (word wrap, table column sizing), so the
+//! result is valid for the `width` it was computed for.
+
+use comrak::nodes::{AstNode, ListType, NodeValue, TableAlignment};
+use comrak::{Arena, Options, parse_document};
+use crossterm::style::Color;
+
+use crate::syntax::highlight::{HighlightSpan, highlight_text};
+use crate::syntax::language::LanguageRegistry;
+use crate::syntax::theme::Theme;
+use crate::ui::framework::cell::CellStyle;
+use crate::ui::text::{char_display_width, display_width, truncate_to_width};
+
+/// A run of text sharing one style. Never contains a newline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdSpan {
+    pub text: String,
+    pub style: CellStyle,
+}
+
+/// One screen row of rendered Markdown. `fill` styles the columns after the
+/// last span (code blocks paint their background to the full width).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MdLine {
+    pub spans: Vec<MdSpan>,
+    pub fill: CellStyle,
+}
+
+impl MdLine {
+    /// The row's text without styles (handy for tests and search).
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+}
+
+pub fn is_markdown_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx"))
+}
+
+fn comrak_options() -> Options {
+    let mut options = Options::default();
+    options.extension.strikethrough = true;
+    options.extension.table = true;
+    options.extension.autolink = true;
+    options.extension.tasklist = true;
+    options.extension.front_matter_delimiter = Some("---".to_string());
+    options
+}
+
+/// Lay out `src` as rows at most `width` display columns wide.
+pub fn render_markdown(
+    src: &str,
+    width: usize,
+    theme: &Theme,
+    langs: &LanguageRegistry,
+) -> Vec<MdLine> {
+    let width = width.max(1);
+    let arena = Arena::new();
+    let root = parse_document(&arena, src, &comrak_options());
+    let mut r = Renderer {
+        out: Vec::new(),
+        width,
+        styles: Styles::new(theme),
+        theme,
+        langs,
+    };
+    r.blocks(root, &[], &[], false, 0);
+    // Drop trailing blank rows left by block spacing.
+    while r.out.last().is_some_and(|l| l.text().trim().is_empty()) {
+        r.out.pop();
+    }
+    r.out
+}
+
+struct Styles {
+    base: CellStyle,
+    dim: CellStyle,
+    heading: CellStyle,
+    rule: CellStyle,
+    code_bg: Color,
+    link: CellStyle,
+    marker: CellStyle,
+    quote_bar: CellStyle,
+}
+
+impl Styles {
+    fn new(theme: &Theme) -> Self {
+        let ui = &theme.ui;
+        Self {
+            base: CellStyle::default(),
+            dim: CellStyle {
+                fg: Some(ui.dim),
+                ..CellStyle::default()
+            },
+            heading: CellStyle {
+                fg: Some(ui.accent),
+                bold: true,
+                ..CellStyle::default()
+            },
+            rule: CellStyle {
+                fg: Some(ui.faint),
+                ..CellStyle::default()
+            },
+            code_bg: ui.current_line_bg(),
+            link: CellStyle {
+                fg: Some(ui.info),
+                underlined: true,
+                ..CellStyle::default()
+            },
+            marker: CellStyle {
+                fg: Some(ui.accent),
+                ..CellStyle::default()
+            },
+            quote_bar: CellStyle {
+                fg: Some(ui.faint),
+                ..CellStyle::default()
+            },
+        }
+    }
+}
+
+struct Renderer<'t> {
+    out: Vec<MdLine>,
+    width: usize,
+    styles: Styles,
+    theme: &'t Theme,
+    langs: &'t LanguageRegistry,
+}
+
+fn span(text: impl Into<String>, style: CellStyle) -> MdSpan {
+    MdSpan {
+        text: text.into(),
+        style,
+    }
+}
+
+fn spans_width(spans: &[MdSpan]) -> usize {
+    spans.iter().map(|s| display_width(&s.text)).sum()
+}
+
+impl<'t> Renderer<'t> {
+    fn push_line(&mut self, prefix: &[MdSpan], mut spans: Vec<MdSpan>, fill: CellStyle) {
+        let mut line = prefix.to_vec();
+        line.append(&mut spans);
+        self.out.push(MdLine { spans: line, fill });
+    }
+
+    fn blank(&mut self, prefix: &[MdSpan]) {
+        // Keep quote bars continuous across paragraph gaps, but don't leave
+        // list indentation as trailing whitespace.
+        let kept: Vec<MdSpan> = prefix
+            .iter()
+            .filter(|s| !s.text.trim().is_empty())
+            .cloned()
+            .collect();
+        self.push_line(&kept, Vec::new(), CellStyle::default());
+    }
+
+    /// Render the block children of `node`. The first emitted row uses
+    /// `first`, every later row `rest` (list markers, quote bars).
+    fn blocks<'a>(
+        &mut self,
+        node: &'a AstNode<'a>,
+        first: &[MdSpan],
+        rest: &[MdSpan],
+        tight: bool,
+        list_depth: usize,
+    ) {
+        let mut emitted_any = false;
+        for child in node.children() {
+            let start = self.out.len();
+            let pfx = if emitted_any { rest } else { first };
+            if emitted_any && !tight {
+                self.blank(rest);
+            }
+            let before_blank = self.out.len();
+            self.block(child, pfx, rest, tight, list_depth);
+            if self.out.len() == before_blank {
+                // Nothing rendered (e.g. empty HTML): undo the separator.
+                self.out.truncate(start);
+            } else {
+                emitted_any = true;
+            }
+        }
+    }
+
+    fn block<'a>(
+        &mut self,
+        node: &'a AstNode<'a>,
+        first: &[MdSpan],
+        rest: &[MdSpan],
+        tight: bool,
+        list_depth: usize,
+    ) {
+        let value = node.data.borrow().value.clone();
+        match value {
+            NodeValue::Paragraph => {
+                let runs = self.inlines(node, self.styles.base);
+                self.wrap_runs(&runs, first, rest);
+            }
+            NodeValue::Heading(h) => {
+                let mut runs = Vec::new();
+                let style = self.styles.heading;
+                if h.level >= 3 {
+                    runs.push(span(
+                        format!("{} ", "#".repeat(h.level as usize)),
+                        self.styles.dim,
+                    ));
+                }
+                runs.extend(self.inlines(node, style));
+                let start = self.out.len();
+                self.wrap_runs(&runs, first, rest);
+                if h.level <= 2 && self.out.len() > start {
+                    let ch = if h.level == 1 { '━' } else { '─' };
+                    let w = self
+                        .out
+                        .iter()
+                        .skip(start)
+                        .map(|l| spans_width(&l.spans) - spans_width(rest))
+                        .max()
+                        .unwrap_or(0)
+                        .max(1);
+                    let avail = self.width.saturating_sub(spans_width(rest)).max(1);
+                    let rule = ch.to_string().repeat(w.min(avail));
+                    self.push_line(
+                        rest,
+                        vec![span(rule, self.styles.rule)],
+                        CellStyle::default(),
+                    );
+                }
+            }
+            NodeValue::CodeBlock(cb) => {
+                self.code_block(&cb.info, &cb.literal, first, rest);
+            }
+            NodeValue::HtmlBlock(h) => {
+                let mut pfx = first;
+                for line in h.literal.trim_end_matches('\n').lines() {
+                    let runs = vec![span(line, self.styles.dim)];
+                    self.wrap_runs(&runs, pfx, rest);
+                    pfx = rest;
+                }
+            }
+            NodeValue::FrontMatter(fm) => {
+                let mut pfx = first;
+                for line in fm.trim_end().lines() {
+                    let runs = vec![span(line, self.styles.dim)];
+                    self.wrap_runs(&runs, pfx, rest);
+                    pfx = rest;
+                }
+            }
+            NodeValue::ThematicBreak => {
+                let avail = self.width.saturating_sub(spans_width(rest)).max(1);
+                self.push_line(
+                    first,
+                    vec![span("─".repeat(avail), self.styles.rule)],
+                    CellStyle::default(),
+                );
+            }
+            NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) => {
+                let bar = span("▎ ", self.styles.quote_bar);
+                let mut f = first.to_vec();
+                f.push(bar.clone());
+                let mut r = rest.to_vec();
+                r.push(bar);
+                self.blocks(node, &f, &r, false, list_depth);
+            }
+            NodeValue::List(list) => {
+                self.list(
+                    node,
+                    list.list_type,
+                    list.start,
+                    list.tight,
+                    first,
+                    rest,
+                    list_depth,
+                );
+            }
+            NodeValue::Item(_) | NodeValue::TaskItem(_) => {
+                // Items are handled by `list`; reaching here means a stray
+                // item, so render its content in place.
+                self.blocks(node, first, rest, tight, list_depth);
+            }
+            NodeValue::Table(t) => {
+                self.table(node, &t.alignments, first, rest);
+            }
+            NodeValue::FootnoteDefinition(_)
+            | NodeValue::DescriptionList
+            | NodeValue::DescriptionItem(_)
+            | NodeValue::DescriptionTerm
+            | NodeValue::DescriptionDetails => {
+                self.blocks(node, first, rest, tight, list_depth);
+            }
+            _ => {
+                // Unknown block: render whatever inline text it carries.
+                let runs = self.inlines(node, self.styles.base);
+                if !runs.is_empty() {
+                    self.wrap_runs(&runs, first, rest);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list<'a>(
+        &mut self,
+        node: &'a AstNode<'a>,
+        kind: ListType,
+        start: usize,
+        tight: bool,
+        first: &[MdSpan],
+        rest: &[MdSpan],
+        depth: usize,
+    ) {
+        let bullets = ["•", "◦", "▪"];
+        let items: Vec<_> = node.children().collect();
+        let last_num = start + items.len().saturating_sub(1);
+        let num_w = last_num.to_string().len();
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 && !tight {
+                self.blank(rest);
+            }
+            let task = match &item.data.borrow().value {
+                NodeValue::TaskItem(c) => Some(c.is_some()),
+                _ => None,
+            };
+            let marker_text = match (kind, task) {
+                (_, Some(true)) => "☑ ".to_string(),
+                (_, Some(false)) => "☐ ".to_string(),
+                (ListType::Bullet, None) => format!("{} ", bullets[depth % bullets.len()]),
+                (ListType::Ordered, None) => format!("{:>w$}. ", start + i, w = num_w),
+            };
+            let indent = " ".repeat(display_width(&marker_text));
+            let mut f = if i == 0 {
+                first.to_vec()
+            } else {
+                rest.to_vec()
+            };
+            f.push(span(marker_text, self.styles.marker));
+            let mut r = rest.to_vec();
+            r.push(span(indent, self.styles.base));
+            let before = self.out.len();
+            self.blocks(item, &f, &r, tight, depth + 1);
+            if self.out.len() == before {
+                // Empty item: still show its marker.
+                self.push_line(&f, Vec::new(), CellStyle::default());
+            }
+        }
+    }
+
+    fn code_block(&mut self, info: &str, literal: &str, first: &[MdSpan], rest: &[MdSpan]) {
+        let bg = CellStyle {
+            bg: Some(self.styles.code_bg),
+            ..CellStyle::default()
+        };
+        let lang = info.split_whitespace().next().unwrap_or("");
+        let spans = self
+            .langs
+            .detect_by_name(lang)
+            .map(|def| highlight_text(literal, def))
+            .unwrap_or_default();
+        let text = literal.strip_suffix('\n').unwrap_or(literal);
+        let avail = self
+            .width
+            .saturating_sub(spans_width(rest))
+            .saturating_sub(1)
+            .max(1);
+        let mut pfx = first;
+        for (idx, line) in text.split('\n').enumerate() {
+            let runs = self.highlighted_runs(line, spans.get(&idx), bg);
+            for chunk in hard_wrap(&runs, avail) {
+                let mut row = vec![span(" ", bg)];
+                row.extend(chunk);
+                self.push_line(pfx, row, bg);
+                pfx = rest;
+            }
+        }
+    }
+
+    fn highlighted_runs(
+        &self,
+        line: &str,
+        spans: Option<&Vec<HighlightSpan>>,
+        bg: CellStyle,
+    ) -> Vec<MdSpan> {
+        let line = line.replace('\t', "    ");
+        let Some(spans) = spans.filter(|_| !line.contains('\u{0}')) else {
+            return vec![span(line, bg)];
+        };
+        // Per-byte capture; innermost (latest-starting) span wins.
+        let mut out: Vec<MdSpan> = Vec::new();
+        let mut styles: Vec<Option<&str>> = vec![None; line.len()];
+        for s in spans {
+            let end = s.end.min(line.len());
+            for slot in styles.iter_mut().take(end).skip(s.start) {
+                *slot = Some(s.capture_name.as_str());
+            }
+        }
+        let mut i = 0;
+        while i < line.len() {
+            let cap = styles[i];
+            let mut j = i + 1;
+            while j < line.len() && (styles[j] == cap || !line.is_char_boundary(j)) {
+                j += 1;
+            }
+            let style = cap
+                .and_then(|c| self.theme.style_for_capture(c))
+                .map(|ts| CellStyle {
+                    fg: ts.fg,
+                    bold: ts.bold,
+                    italic: ts.italic,
+                    ..bg
+                })
+                .unwrap_or(bg);
+            out.push(span(&line[i..j], style));
+            i = j;
+        }
+        out
+    }
+
+    fn table<'a>(
+        &mut self,
+        node: &'a AstNode<'a>,
+        aligns: &[TableAlignment],
+        first: &[MdSpan],
+        rest: &[MdSpan],
+    ) {
+        let mut rows: Vec<(bool, Vec<Vec<MdSpan>>)> = Vec::new();
+        for row in node.children() {
+            let header = matches!(row.data.borrow().value, NodeValue::TableRow(true));
+            let base = if header {
+                CellStyle {
+                    bold: true,
+                    ..self.styles.base
+                }
+            } else {
+                self.styles.base
+            };
+            let cells = row
+                .children()
+                .map(|cell| {
+                    let mut runs = self.inlines(cell, base);
+                    for r in &mut runs {
+                        r.text = r.text.replace('\n', " ");
+                    }
+                    runs
+                })
+                .collect();
+            rows.push((header, cells));
+        }
+        let ncols = rows.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
+        if ncols == 0 {
+            return;
+        }
+        let mut widths = vec![1usize; ncols];
+        for (_, cells) in &rows {
+            for (i, c) in cells.iter().enumerate() {
+                widths[i] = widths[i].max(spans_width(c));
+            }
+        }
+        // Borders: "│ " before each column, " │" after the last, " │ " between.
+        let avail = self.width.saturating_sub(spans_width(rest));
+        let chrome = 3 * ncols + 1;
+        let budget = avail.saturating_sub(chrome).max(ncols);
+        shrink_widths(&mut widths, budget);
+
+        let border = self.styles.rule;
+        let rule_line = |l: &str, m: &str, r: &str, widths: &[usize]| -> Vec<MdSpan> {
+            let mut s = String::from(l);
+            for (i, w) in widths.iter().enumerate() {
+                s.push_str(&"─".repeat(w + 2));
+                s.push_str(if i + 1 == widths.len() { r } else { m });
+            }
+            vec![span(s, border)]
+        };
+        let mut pfx = first;
+        self.push_line(pfx, rule_line("┌", "┬", "┐", &widths), CellStyle::default());
+        pfx = rest;
+        for (ri, (header, cells)) in rows.iter().enumerate() {
+            let mut line = vec![span("│", border)];
+            for (i, w) in widths.iter().enumerate() {
+                line.push(span(" ", self.styles.base));
+                let cell = cells.get(i).cloned().unwrap_or_default();
+                let clipped = clip_runs(&cell, *w);
+                let used = spans_width(&clipped);
+                let pad = w.saturating_sub(used);
+                let (lpad, rpad) = match aligns.get(i) {
+                    Some(TableAlignment::Right) => (pad, 0),
+                    Some(TableAlignment::Center) => (pad / 2, pad - pad / 2),
+                    _ => (0, pad),
+                };
+                if lpad > 0 {
+                    line.push(span(" ".repeat(lpad), self.styles.base));
+                }
+                line.extend(clipped);
+                if rpad > 0 {
+                    line.push(span(" ".repeat(rpad), self.styles.base));
+                }
+                line.push(span(" │", border));
+            }
+            self.push_line(pfx, line, CellStyle::default());
+            if *header && ri + 1 < rows.len() {
+                self.push_line(pfx, rule_line("├", "┼", "┤", &widths), CellStyle::default());
+            }
+        }
+        self.push_line(pfx, rule_line("└", "┴", "┘", &widths), CellStyle::default());
+    }
+
+    /// Flatten the inline children of `node` into styled runs. Hard line
+    /// breaks are kept as `"\n"` runs for `wrap_runs`.
+    fn inlines<'a>(&self, node: &'a AstNode<'a>, style: CellStyle) -> Vec<MdSpan> {
+        let mut out = Vec::new();
+        for child in node.children() {
+            self.inline(child, style, &mut out);
+        }
+        out
+    }
+
+    fn inline<'a>(&self, node: &'a AstNode<'a>, style: CellStyle, out: &mut Vec<MdSpan>) {
+        let value = node.data.borrow().value.clone();
+        match value {
+            NodeValue::Text(t) => out.push(span(t, style)),
+            NodeValue::SoftBreak => out.push(span(" ", style)),
+            NodeValue::LineBreak => out.push(span("\n", style)),
+            NodeValue::Code(c) => out.push(span(
+                c.literal,
+                CellStyle {
+                    bg: Some(self.styles.code_bg),
+                    ..style
+                },
+            )),
+            NodeValue::HtmlInline(h) => out.push(span(h, self.styles.dim)),
+            NodeValue::Emph => {
+                for c in node.children() {
+                    self.inline(
+                        c,
+                        CellStyle {
+                            italic: true,
+                            ..style
+                        },
+                        out,
+                    );
+                }
+            }
+            NodeValue::Strong => {
+                for c in node.children() {
+                    self.inline(
+                        c,
+                        CellStyle {
+                            bold: true,
+                            ..style
+                        },
+                        out,
+                    );
+                }
+            }
+            NodeValue::Strikethrough => {
+                for c in node.children() {
+                    self.inline(
+                        c,
+                        CellStyle {
+                            crossed_out: true,
+                            ..style
+                        },
+                        out,
+                    );
+                }
+            }
+            NodeValue::Underline => {
+                for c in node.children() {
+                    self.inline(
+                        c,
+                        CellStyle {
+                            underlined: true,
+                            ..style
+                        },
+                        out,
+                    );
+                }
+            }
+            NodeValue::Link(_) | NodeValue::WikiLink(_) => {
+                let link = CellStyle {
+                    fg: self.styles.link.fg,
+                    underlined: true,
+                    ..style
+                };
+                for c in node.children() {
+                    self.inline(c, link, out);
+                }
+            }
+            NodeValue::Image(_) => {
+                let img = CellStyle {
+                    fg: self.styles.link.fg,
+                    ..style
+                };
+                out.push(span("[image: ", img));
+                for c in node.children() {
+                    self.inline(c, img, out);
+                }
+                out.push(span("]", img));
+            }
+            NodeValue::FootnoteReference(f) => {
+                out.push(span(format!("[^{}]", f.name), self.styles.link));
+            }
+            _ => {
+                for c in node.children() {
+                    self.inline(c, style, out);
+                }
+            }
+        }
+    }
+
+    /// Greedy word wrap of `runs` into rows of at most `width` columns
+    /// including the prefix. CJK characters may break anywhere.
+    fn wrap_runs(&mut self, runs: &[MdSpan], first: &[MdSpan], rest: &[MdSpan]) {
+        let mut rows: Vec<Vec<MdSpan>> = Vec::new();
+        let mut cur: Vec<MdSpan> = Vec::new();
+        let mut cur_w = 0usize;
+        let mut pending_space: Option<CellStyle> = None;
+        let avail_for = |rows: &Vec<Vec<MdSpan>>| {
+            let p = if rows.is_empty() { first } else { rest };
+            self.width.saturating_sub(spans_width(p)).max(1)
+        };
+
+        for tok in tokenize(runs) {
+            match tok {
+                Token::Newline => {
+                    rows.push(std::mem::take(&mut cur));
+                    cur_w = 0;
+                    pending_space = None;
+                }
+                Token::Space(style) => {
+                    if cur_w > 0 {
+                        pending_space = Some(style);
+                    }
+                }
+                Token::Word(parts) => {
+                    let w: usize = spans_width(&parts);
+                    let avail = avail_for(&rows);
+                    let sp = usize::from(pending_space.is_some());
+                    if cur_w > 0 && cur_w + sp + w > avail {
+                        rows.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                        pending_space = None;
+                    }
+                    if let Some(s) = pending_space.take() {
+                        push_merged(&mut cur, " ", s);
+                        cur_w += 1;
+                    }
+                    // A word longer than a whole row: split it by columns.
+                    for part in parts {
+                        for ch in part.text.chars() {
+                            let cw = char_display_width(ch);
+                            if cur_w > 0 && cur_w + cw > avail_for(&rows) {
+                                rows.push(std::mem::take(&mut cur));
+                                cur_w = 0;
+                            }
+                            let mut buf = [0u8; 4];
+                            push_merged(&mut cur, ch.encode_utf8(&mut buf), part.style);
+                            cur_w += cw;
+                        }
+                    }
+                }
+            }
+        }
+        if !cur.is_empty() || rows.is_empty() {
+            rows.push(cur);
+        }
+        for (i, row) in rows.into_iter().enumerate() {
+            let pfx = if i == 0 { first } else { rest };
+            self.push_line(pfx, row, CellStyle::default());
+        }
+    }
+}
+
+enum Token {
+    Newline,
+    Space(CellStyle),
+    /// A breakable unit: a run of non-space narrow characters (possibly
+    /// spanning style changes) or a single wide character.
+    Word(Vec<MdSpan>),
+}
+
+fn tokenize(runs: &[MdSpan]) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut word: Vec<MdSpan> = Vec::new();
+    let flush = |word: &mut Vec<MdSpan>, out: &mut Vec<Token>| {
+        if !word.is_empty() {
+            out.push(Token::Word(std::mem::take(word)));
+        }
+    };
+    for run in runs {
+        // Inline code keeps its spaces as part of the word background.
+        let code = run.style.bg.is_some();
+        for ch in run.text.chars() {
+            if ch == '\n' {
+                flush(&mut word, &mut out);
+                out.push(Token::Newline);
+            } else if ch.is_whitespace() && !code {
+                flush(&mut word, &mut out);
+                out.push(Token::Space(run.style));
+            } else if char_display_width(ch) >= 2 {
+                flush(&mut word, &mut out);
+                out.push(Token::Word(vec![span(ch.to_string(), run.style)]));
+            } else {
+                let mut buf = [0u8; 4];
+                push_merged(&mut word, ch.encode_utf8(&mut buf), run.style);
+            }
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+fn push_merged(spans: &mut Vec<MdSpan>, text: &str, style: CellStyle) {
+    if let Some(last) = spans.last_mut()
+        && last.style == style
+    {
+        last.text.push_str(text);
+        return;
+    }
+    spans.push(span(text, style));
+}
+
+/// Split runs into rows of at most `width` columns, breaking anywhere.
+fn hard_wrap(runs: &[MdSpan], width: usize) -> Vec<Vec<MdSpan>> {
+    let mut rows = vec![Vec::new()];
+    let mut w = 0usize;
+    for run in runs {
+        for ch in run.text.chars() {
+            let cw = char_display_width(ch);
+            if w > 0 && w + cw > width {
+                rows.push(Vec::new());
+                w = 0;
+            }
+            let mut buf = [0u8; 4];
+            push_merged(
+                rows.last_mut().unwrap(),
+                ch.encode_utf8(&mut buf),
+                run.style,
+            );
+            w += cw;
+        }
+    }
+    rows
+}
+
+/// Truncate runs to `width` columns, ending with `…` when cut.
+fn clip_runs(runs: &[MdSpan], width: usize) -> Vec<MdSpan> {
+    if spans_width(runs) <= width {
+        return runs.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut left = width.saturating_sub(1);
+    for run in runs {
+        if left == 0 {
+            break;
+        }
+        let (t, used) = truncate_to_width(&run.text, left);
+        if !t.is_empty() {
+            out.push(span(t, run.style));
+        }
+        left -= used;
+        if used < display_width(&run.text) {
+            break;
+        }
+    }
+    let style = runs.last().map(|r| r.style).unwrap_or_default();
+    out.push(span("…", style));
+    out
+}
+
+/// Shrink column widths to fit `budget`, taking from the widest first.
+fn shrink_widths(widths: &mut [usize], budget: usize) {
+    let mut total: usize = widths.iter().sum();
+    while total > budget {
+        let Some((i, &w)) = widths.iter().enumerate().max_by_key(|(_, w)| **w) else {
+            return;
+        };
+        if w <= 1 {
+            return;
+        }
+        widths[i] -= 1;
+        total -= 1;
+    }
+}
+
+/// Cache of rendered rows for one document at one width.
+#[derive(Default)]
+pub struct MarkdownCache {
+    key: Option<(u64, usize)>,
+    lines: Vec<MdLine>,
+}
+
+impl MarkdownCache {
+    pub fn get_or_render(
+        &mut self,
+        src_lines: &[String],
+        width: usize,
+        theme: &Theme,
+    ) -> &[MdLine] {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        src_lines.hash(&mut h);
+        let key = (h.finish(), width);
+        if self.key != Some(key) {
+            let langs = LanguageRegistry::new();
+            self.lines = render_markdown(&src_lines.join("\n"), width, theme, &langs);
+            self.key = Some(key);
+        }
+        &self.lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(src: &str, width: usize) -> Vec<String> {
+        let theme = Theme::dark();
+        let langs = LanguageRegistry::new();
+        render_markdown(src, width, &theme, &langs)
+            .iter()
+            .map(|l| l.text())
+            .collect()
+    }
+
+    #[test]
+    fn headings_get_rules_and_markers() {
+        let rows = render("# Title\n\n## Sub\n\n### Third\n", 40);
+        assert_eq!(
+            rows,
+            vec!["Title", "━━━━━", "", "Sub", "───", "", "### Third"]
+        );
+    }
+
+    #[test]
+    fn heading_is_bold_accent() {
+        let theme = Theme::dark();
+        let langs = LanguageRegistry::new();
+        let lines = render_markdown("# Hi", 20, &theme, &langs);
+        assert!(lines[0].spans[0].style.bold);
+        assert_eq!(lines[0].spans[0].style.fg, Some(theme.ui.accent));
+    }
+
+    #[test]
+    fn inline_styles_map_to_cell_attributes() {
+        let theme = Theme::dark();
+        let langs = LanguageRegistry::new();
+        let lines = render_markdown("a **b** *c* ~~d~~ `e`", 40, &theme, &langs);
+        let find = |t: &str| {
+            lines[0]
+                .spans
+                .iter()
+                .find(|s| s.text == t)
+                .unwrap_or_else(|| panic!("span {t:?} in {:?}", lines[0].spans))
+                .style
+        };
+        assert!(find("b").bold);
+        assert!(find("c").italic);
+        assert!(find("d").crossed_out);
+        assert!(find("e").bg.is_some());
+        assert_eq!(lines[0].text(), "a b c d e");
+    }
+
+    #[test]
+    fn paragraphs_word_wrap() {
+        let rows = render("alpha beta gamma delta", 11);
+        assert_eq!(rows, vec!["alpha beta", "gamma delta"]);
+    }
+
+    #[test]
+    fn cjk_wraps_anywhere() {
+        let rows = render("あいうえおかきく", 6);
+        assert_eq!(rows, vec!["あいう", "えおか", "きく"]);
+    }
+
+    #[test]
+    fn lists_bullets_numbers_and_tasks() {
+        let rows = render(
+            "- one\n- two\n  - nested\n\n1. a\n2. b\n\n- [ ] todo\n- [x] done\n",
+            40,
+        );
+        assert_eq!(
+            rows,
+            vec![
+                "• one",
+                "• two",
+                "  ◦ nested",
+                "",
+                "1. a",
+                "2. b",
+                "",
+                "☐ todo",
+                "☑ done",
+            ]
+        );
+    }
+
+    #[test]
+    fn list_item_continuation_is_indented() {
+        let rows = render("- alpha beta gamma", 12);
+        assert_eq!(rows, vec!["• alpha beta", "  gamma"]);
+    }
+
+    #[test]
+    fn blockquote_has_bar_on_every_row() {
+        let rows = render("> one\n>\n> two", 20);
+        assert_eq!(rows, vec!["▎ one", "▎ ", "▎ two"]);
+    }
+
+    #[test]
+    fn code_block_fills_background_and_highlights() {
+        let theme = Theme::dark();
+        let langs = LanguageRegistry::new();
+        let lines = render_markdown("```rust\nfn main() {}\n```\n", 30, &theme, &langs);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), " fn main() {}");
+        assert!(lines[0].fill.bg.is_some());
+        let fn_span = lines[0].spans.iter().find(|s| s.text == "fn").unwrap();
+        assert!(fn_span.style.fg.is_some(), "keyword highlighted");
+    }
+
+    #[test]
+    fn table_draws_box_and_aligns() {
+        let rows = render("| a | bb |\n|---|---:|\n| ccc | d |\n", 40);
+        assert_eq!(
+            rows,
+            vec![
+                "┌─────┬────┐",
+                "│ a   │ bb │",
+                "├─────┼────┤",
+                "│ ccc │  d │",
+                "└─────┴────┘",
+            ]
+        );
+    }
+
+    #[test]
+    fn table_shrinks_to_width() {
+        let rows = render("| aaaaaaaaaa | bbbbbbbbbb |\n|---|---|\n| x | y |\n", 15);
+        assert!(rows.iter().all(|r| display_width(r) <= 15), "{rows:?}");
+        assert!(rows[1].contains('…'));
+    }
+
+    #[test]
+    fn links_and_images_show_text() {
+        let rows = render("see [docs](https://x) ![logo](a.png)", 40);
+        assert_eq!(rows, vec!["see docs [image: logo]"]);
+    }
+
+    #[test]
+    fn thematic_break_spans_width() {
+        let rows = render("a\n\n---\n\nb", 5);
+        assert_eq!(rows, vec!["a", "", "─────", "", "b"]);
+    }
+
+    #[test]
+    fn markdown_paths() {
+        assert!(is_markdown_path(std::path::Path::new("README.md")));
+        assert!(is_markdown_path(std::path::Path::new("a.MARKDOWN")));
+        assert!(!is_markdown_path(std::path::Path::new("a.rs")));
+    }
+}

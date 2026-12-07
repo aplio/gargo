@@ -204,6 +204,29 @@ impl LanguageRegistry {
             .find(|lang| lang.extensions.contains(&ext))
     }
 
+    /// Language for a Markdown code-fence info string such as `rust`, `py`
+    /// or `TypeScript`: matched against language names, extensions and a
+    /// few common aliases, case-insensitively.
+    pub fn detect_by_name(&self, name: &str) -> Option<&LanguageDef> {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        let alias = match name.as_str() {
+            "javascript" | "node" => "js",
+            "typescript" => "ts",
+            "python" | "python3" => "py",
+            "golang" => "go",
+            "shell" | "console" | "shellscript" => "sh",
+            "c++" => "cpp",
+            "ruby" => "rb",
+            other => other,
+        };
+        self.languages
+            .iter()
+            .find(|lang| lang.name.eq_ignore_ascii_case(alias) || lang.extensions.contains(&alias))
+    }
+
     pub fn ts_language(lang_fn: LanguageFn) -> Language {
         Language::new(lang_fn)
     }

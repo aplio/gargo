@@ -165,6 +165,10 @@ pub struct Explorer {
     /// When true, branch-compare file previews render side-by-side
     /// (base version left, worktree right) instead of inline with a gutter.
     preview_split: bool,
+    /// When true, Markdown files outside branch-compare mode preview as
+    /// rendered text (headings, lists, tables...) instead of raw source.
+    preview_markdown: bool,
+    markdown_cache: crate::ui::markdown::MarkdownCache,
     /// Split payload of the previewed branch-compare file (aligned rows +
     /// per-side syntax highlights); empty when split mode is off or the
     /// split is unavailable (binary, missing file).
@@ -268,6 +272,8 @@ impl Explorer {
             preview_gutter: HashMap::new(),
             branch_diff_gutter_cache: HashMap::new(),
             preview_split: false,
+            preview_markdown: true,
+            markdown_cache: Default::default(),
             preview_split_rows: Vec::new(),
             preview_split_left_spans: HashMap::new(),
             preview_split_right_spans: HashMap::new(),
@@ -327,6 +333,8 @@ impl Explorer {
             preview_gutter: HashMap::new(),
             branch_diff_gutter_cache: HashMap::new(),
             preview_split: false,
+            preview_markdown: true,
+            markdown_cache: Default::default(),
             preview_split_rows: Vec::new(),
             preview_split_left_spans: HashMap::new(),
             preview_split_right_spans: HashMap::new(),
@@ -648,6 +656,29 @@ impl Explorer {
         self.preview_split
     }
 
+    /// Switch Markdown previews between rendered and raw source.
+    pub fn toggle_preview_markdown(&mut self) {
+        self.preview_markdown = !self.preview_markdown;
+        self.preview_scroll = 0;
+        self.preview_horizontal_scroll = 0;
+    }
+
+    pub fn preview_markdown_enabled(&self) -> bool {
+        self.preview_markdown
+    }
+
+    /// Whether the current preview is shown as rendered Markdown. Branch
+    /// compare keeps the raw source so the diff gutter lines up with lines.
+    fn markdown_preview_active(&self) -> bool {
+        self.preview_markdown
+            && self.mode != ExplorerMode::BranchCompare
+            && self.preview_kind == PreviewKind::File
+            && self
+                .preview_path
+                .as_deref()
+                .is_some_and(crate::ui::markdown::is_markdown_path)
+    }
+
     /// Set dotfile visibility and reread the directory, keeping the current
     /// selection when the entry survives the change. A session-local toggle:
     /// the config file is not touched.
@@ -838,6 +869,8 @@ impl Explorer {
                 let rel = p.strip_prefix(&self.project_root).unwrap_or(p);
                 let label = if split_active {
                     "PREVIEW[split]"
+                } else if self.markdown_preview_active() {
+                    "PREVIEW[md]"
                 } else {
                     "PREVIEW"
                 };
@@ -875,6 +908,11 @@ impl Explorer {
                 cell_rows,
                 data,
             });
+            return;
+        }
+
+        if self.markdown_preview_active() {
+            self.render_preview_markdown(surface, x, body_y, width, body_h, theme);
             return;
         }
 
@@ -990,6 +1028,50 @@ impl Explorer {
                 }
             } else {
                 surface.fill_region(x, screen_row, width, ' ', &default_style);
+            }
+        }
+    }
+
+    /// Render the previewed Markdown file as styled rows. Scrolling is in
+    /// rendered rows; text always wraps to the pane, so `wrap` and the
+    /// horizontal scroll don't apply.
+    fn render_preview_markdown(
+        &mut self,
+        surface: &mut Surface,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+    ) {
+        // One column of left padding keeps text off the sidebar border.
+        let text_x = x + 1;
+        let text_w = width.saturating_sub(1).max(1);
+        let lines = self
+            .markdown_cache
+            .get_or_render(&self.preview_lines, text_w, theme);
+        let max_scroll = lines.len().saturating_sub(height);
+        if self.preview_scroll > max_scroll {
+            self.preview_scroll = max_scroll;
+        }
+        let default_style = CellStyle::default();
+        for row in 0..height {
+            let screen_row = y + row;
+            surface.fill_region(x, screen_row, width, ' ', &default_style);
+            let Some(line) = lines.get(self.preview_scroll + row) else {
+                continue;
+            };
+            let mut col = 0usize;
+            for span in &line.spans {
+                if col >= text_w {
+                    break;
+                }
+                let (visible, used) = truncate_to_width(&span.text, text_w - col);
+                surface.put_str(text_x + col, screen_row, visible, &span.style);
+                col += used;
+            }
+            if col < text_w {
+                surface.fill_region(text_x + col, screen_row, text_w - col, ' ', &line.fill);
             }
         }
     }
@@ -1440,6 +1522,10 @@ impl Explorer {
             KeyCode::Char('d') => self.start_delete_confirm(),
             KeyCode::Char('p') => {
                 self.set_preview_mode(!self.preview_mode);
+                EventResult::Consumed
+            }
+            KeyCode::Char('m') if self.preview_mode => {
+                self.toggle_preview_markdown();
                 EventResult::Consumed
             }
             KeyCode::Char('s') if self.mode == ExplorerMode::BranchCompare => {
@@ -2800,6 +2886,39 @@ mod tests {
         explorer.render_preview(&mut surface, 0, 0, width, 8, &theme, false);
         assert_eq!(surface_row_text(&surface, 1, width), "x".repeat(10));
         assert_eq!(surface_row_text(&surface, 2, width).trim_end(), "second");
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn markdown_preview_renders_and_m_toggles_raw() {
+        let dir = setup("preview_markdown");
+        fs::write(dir.join("doc.md"), "# Title\n\n- **one**\n- two\n").unwrap();
+        let mut explorer = Explorer::new(dir.clone(), &dir, &HashMap::new());
+        explorer.select_by_name("doc.md");
+        explorer.set_preview_mode(true);
+        wait_for_preview(&mut explorer);
+
+        let theme = Theme::dark();
+        let width = 20;
+        let mut surface = Surface::new(width, 8);
+        explorer.render_preview(&mut surface, 0, 0, width, 8, &theme, false);
+        assert!(surface_row_text(&surface, 0, width).starts_with("PREVIEW[md]"));
+        // One column of left padding, then the rendered rows.
+        assert_eq!(surface_row_text(&surface, 1, width).trim_end(), " Title");
+        assert!(surface.get(1, 1).style.bold, "heading is bold");
+        assert_eq!(surface_row_text(&surface, 2, width).trim_end(), " ━━━━━");
+        assert_eq!(surface_row_text(&surface, 4, width).trim_end(), " • one");
+        assert!(surface.get(3, 4).style.bold, "strong text is bold");
+        assert_eq!(surface_row_text(&surface, 5, width).trim_end(), " • two");
+
+        let key = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
+        explorer.handle_key(key, &KeyState::Normal);
+        assert!(!explorer.preview_markdown_enabled());
+        let mut surface = Surface::new(width, 8);
+        explorer.render_preview(&mut surface, 0, 0, width, 8, &theme, false);
+        assert!(surface_row_text(&surface, 0, width).starts_with("PREVIEW: "));
+        assert_eq!(surface_row_text(&surface, 1, width).trim_end(), "# Title");
 
         cleanup(&dir);
     }

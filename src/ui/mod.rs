@@ -9,6 +9,8 @@ pub mod framework;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod image;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod markdown;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod overlays;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod popup_layout;

@@ -107,8 +107,8 @@ pub struct Compositor {
     markdown_previews: std::collections::HashMap<WindowId, crate::ui::markdown::MarkdownCache>,
     /// Kitty placeholder images painted this frame, waiting to be sent.
     pending_virtual_images: Vec<crate::ui::markdown::MdImageRef>,
-    /// Placeholder images the terminal already holds, with their cell size.
-    sent_virtual_images: std::collections::HashMap<u32, (u16, u16)>,
+    /// Placeholder images the terminal holds, with when each was last painted.
+    sent_virtual_images: std::collections::HashMap<u32, std::time::Instant>,
 }
 
 #[derive(Debug, Clone)]

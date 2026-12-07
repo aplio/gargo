@@ -8,6 +8,10 @@ use crate::core::document::Document;
 use crate::ui::markdown::{MarkdownCache, is_markdown_path, paint_md_line, row_for_source_line};
 use crate::ui::text::truncate_to_width;
 
+/// How long a placeholder image may go unpainted before the terminal's copy
+/// is freed. Long enough that scrolling past and back doesn't re-send it.
+const VIRTUAL_IMAGE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl Compositor {
     /// Open a preview of `buffer_id` to the right of the focused window, or
     /// close every preview of it when one is already open. Focus stays on
@@ -92,13 +96,14 @@ impl Compositor {
 
     /// Paint `buffer` as rendered Markdown into `rect`: a title row, then the
     /// body scrolled so the cursor's block sits on the same screen row as
-    /// the cursor in the source pane.
+    /// the cursor in the source pane (`source_rect`, when one is visible).
     pub(super) fn render_markdown_preview_pane(
         &mut self,
         ctx: &RenderContext,
         window_id: WindowId,
         buffer: &Document,
         rect: PaneRect,
+        source_rect: Option<PaneRect>,
     ) {
         let PaneRect {
             x,
@@ -138,7 +143,14 @@ impl Compositor {
         let Some(cache) = self.markdown_previews.get_mut(&window_id) else {
             return;
         };
-        let content_key = (buffer.id as u64) << 40 ^ buffer.version;
+        // The path matters too: saving an untitled buffer changes where
+        // relative image links resolve.
+        let content_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (buffer.id, buffer.version, &buffer.file_path).hash(&mut h);
+            h.finish()
+        };
         let base_dir = buffer
             .file_path
             .as_deref()
@@ -147,9 +159,16 @@ impl Compositor {
             buffer.rope.to_string()
         });
 
-        // Keep the cursor's block at the cursor's row in the source pane.
+        // Keep the cursor's block at the cursor's row in the source pane,
+        // measured in screen rows (soft-wrapped lines take several).
         let cursor_line = buffer.cursor_line();
-        let cursor_screen_row = cursor_line.saturating_sub(buffer.scroll_offset);
+        let cursor_screen_row = source_rect
+            .and_then(|src| {
+                self.text_view
+                    .cursor_for_buffer(ctx, buffer, src, false)
+                    .map(|(_, row, _)| usize::from(row).saturating_sub(src.y))
+            })
+            .unwrap_or_else(|| cursor_line.saturating_sub(buffer.scroll_offset));
         let anchor = row_for_source_line(lines, cursor_line);
         let max_scroll = lines.len().saturating_sub(body_h);
         let scroll = anchor
@@ -173,31 +192,42 @@ impl Compositor {
     }
 
     /// Make sure the terminal holds every placeholder image painted this
-    /// frame, at the size it was laid out with. Images are sent once and
-    /// only re-placed when their cell size changes.
+    /// frame. Each (image, size) has its own id and is sent once; images
+    /// not painted for [`VIRTUAL_IMAGE_TTL`] are freed in the terminal so a
+    /// long session doesn't pile them up.
     pub(super) fn flush_virtual_images(&mut self, stdout: &mut impl Write) -> io::Result<()> {
+        let now = std::time::Instant::now();
         for image in std::mem::take(&mut self.pending_virtual_images) {
-            match self.sent_virtual_images.get(&image.id) {
-                Some(&(cols, rows)) if (cols, rows) == (image.cols, image.rows) => {}
-                Some(_) => {
-                    crate::ui::image::place_virtual_image(
-                        stdout, image.id, image.cols, image.rows,
-                    )?;
-                    self.sent_virtual_images
-                        .insert(image.id, (image.cols, image.rows));
-                }
-                None => {
-                    let Some(data) = crate::ui::image::virtual_image_by_id(image.id) else {
-                        continue;
-                    };
-                    crate::ui::image::transmit_virtual_image(
-                        stdout, image.id, image.cols, image.rows, &data,
-                    )?;
-                    self.sent_virtual_images
-                        .insert(image.id, (image.cols, image.rows));
-                }
+            if let Some(last_painted) = self.sent_virtual_images.get_mut(&image.id) {
+                *last_painted = now;
+                continue;
             }
+            let Some(data) = crate::ui::image::virtual_image_data(image.key) else {
+                continue;
+            };
+            crate::ui::image::transmit_virtual_image(
+                stdout, image.id, image.cols, image.rows, &data,
+            )?;
+            self.sent_virtual_images.insert(image.id, now);
+        }
+        let expired: Vec<u32> = self
+            .sent_virtual_images
+            .iter()
+            .filter(|(_, at)| now.duration_since(**at) >= VIRTUAL_IMAGE_TTL)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            crate::ui::image::delete_virtual_image(stdout, id)?;
+            self.sent_virtual_images.remove(&id);
         }
         Ok(())
+    }
+
+    /// Free every placeholder image sent to the terminal (on exit).
+    pub fn release_virtual_images(&mut self, stdout: &mut impl Write) -> io::Result<()> {
+        for id in std::mem::take(&mut self.sent_virtual_images).into_keys() {
+            crate::ui::image::delete_virtual_image(stdout, id)?;
+        }
+        stdout.flush()
     }
 }

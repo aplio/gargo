@@ -385,13 +385,30 @@ impl Compositor {
         let focused_window = self.window_manager.focused_window_id();
         let active_buffer_id = ctx.editor.active_buffer().id;
 
-        for pane in layout.panes {
+        for pane in &layout.panes {
+            let pane = *pane;
             let Some(buffer) = ctx.editor.buffer_by_id(pane.buffer_id) else {
                 continue;
             };
             if self.is_markdown_preview_window(pane.window_id) && Self::previews_as_markdown(buffer)
             {
-                self.render_markdown_preview_pane(ctx, pane.window_id, buffer, pane.rect);
+                // The source pane the preview scrolls with: prefer the
+                // focused one when the buffer is shown more than once.
+                let sources = layout.panes.iter().filter(|p| {
+                    p.buffer_id == pane.buffer_id && !self.is_markdown_preview_window(p.window_id)
+                });
+                let source_rect = sources
+                    .clone()
+                    .find(|p| p.window_id == focused_window)
+                    .or_else(|| sources.clone().next())
+                    .map(|p| p.rect);
+                self.render_markdown_preview_pane(
+                    ctx,
+                    pane.window_id,
+                    buffer,
+                    pane.rect,
+                    source_rect,
+                );
                 continue;
             }
             let is_focused = pane.window_id == focused_window;

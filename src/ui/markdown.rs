@@ -29,7 +29,8 @@ pub struct MdSpan {
 /// Size and id of an image a caller can show through kitty placeholders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageInfo {
-    pub id: u32,
+    /// Content key of the decoded image ([`crate::ui::image::ImageKey`]).
+    pub key: u64,
     pub width: u32,
     pub height: u32,
 }
@@ -38,6 +39,9 @@ pub struct ImageInfo {
 /// image transmitted with this id and size before the cells resolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MdImageRef {
+    /// Content key of the decoded image to transmit.
+    pub key: u64,
+    /// Terminal image id, unique per (key, size).
     pub id: u32,
     pub cols: u16,
     pub rows: u16,
@@ -304,7 +308,7 @@ impl<'t> Renderer<'t> {
                         .out
                         .iter()
                         .skip(start)
-                        .map(|l| spans_width(&l.spans) - spans_width(rest))
+                        .map(|l| spans_width(&l.spans).saturating_sub(spans_width(rest)))
                         .max()
                         .unwrap_or(0)
                         .max(1);
@@ -458,13 +462,15 @@ impl<'t> Renderer<'t> {
             avail as u16,
             MAX_IMAGE_ROWS as u16,
         );
+        let id = crate::ui::image::sized_image_id(info.key, cols, rows);
         let image = MdImageRef {
-            id: info.id,
+            key: info.key,
+            id,
             cols,
             rows,
         };
         let style = CellStyle {
-            fg: Some(crate::ui::image::placeholder_color(info.id)),
+            fg: Some(crate::ui::image::placeholder_color(id)),
             ..CellStyle::default()
         };
         let mut pfx = first;
@@ -492,12 +498,16 @@ impl<'t> Renderer<'t> {
             ..CellStyle::default()
         };
         let lang = info.split_whitespace().next().unwrap_or("");
+        // Expand tabs before highlighting: span offsets are bytes into the
+        // text they were computed on, so expanding afterwards would shift
+        // every span after a tab.
+        let literal = literal.replace('\t', "    ");
         let spans = self
             .langs
             .detect_by_name(lang)
-            .map(|def| highlight_text(literal, def))
+            .map(|def| highlight_text(&literal, def))
             .unwrap_or_default();
-        let text = literal.strip_suffix('\n').unwrap_or(literal);
+        let text = literal.strip_suffix('\n').unwrap_or(&literal);
         let avail = self
             .width
             .saturating_sub(spans_width(rest))
@@ -523,8 +533,7 @@ impl<'t> Renderer<'t> {
         spans: Option<&Vec<HighlightSpan>>,
         bg: CellStyle,
     ) -> Vec<MdSpan> {
-        let line = line.replace('\t', "    ");
-        let Some(spans) = spans.filter(|_| !line.contains('\u{0}')) else {
+        let Some(spans) = spans else {
             return vec![span(line, bg)];
         };
         // Per-byte capture; innermost (latest-starting) span wins.
@@ -604,6 +613,12 @@ impl<'t> Renderer<'t> {
         // Borders: "│ " before each column, " │" after the last, " │ " between.
         let avail = self.width.saturating_sub(spans_width(rest));
         let chrome = 3 * ncols + 1;
+        if avail < chrome + ncols {
+            // Not even one column per cell fits inside the borders: list each
+            // row's cells as wrapped text instead of a clipped box.
+            self.table_as_text(&rows, &row_lines, first, rest);
+            return;
+        }
         let budget = avail.saturating_sub(chrome).max(ncols);
         shrink_widths(&mut widths, budget);
 
@@ -648,6 +663,30 @@ impl<'t> Renderer<'t> {
             }
         }
         self.push_line(pfx, rule_line("└", "┴", "┘", &widths), CellStyle::default());
+    }
+
+    /// Narrow-pane table: one wrapped line per row, cells joined by ` │ `.
+    fn table_as_text(
+        &mut self,
+        rows: &[(bool, Vec<Vec<MdSpan>>)],
+        row_lines: &[usize],
+        first: &[MdSpan],
+        rest: &[MdSpan],
+    ) {
+        let table_line = self.src_line;
+        let mut pfx = first;
+        for (ri, (_, cells)) in rows.iter().enumerate() {
+            self.src_line = row_lines.get(ri).copied().unwrap_or(table_line);
+            let mut runs = Vec::new();
+            for (ci, cell) in cells.iter().enumerate() {
+                if ci > 0 {
+                    runs.push(span(" │ ", self.styles.rule));
+                }
+                runs.extend(cell.iter().cloned());
+            }
+            self.wrap_runs(&runs, pfx, rest);
+            pfx = rest;
+        }
     }
 
     /// Flatten the inline children of `node` into styled runs. Hard line
@@ -943,9 +982,24 @@ pub fn row_for_source_line(lines: &[MdLine], line: usize) -> usize {
 /// Cache of rendered rows for one document at one width.
 #[derive(Default)]
 pub struct MarkdownCache {
-    key: Option<(u64, usize, u64)>,
+    key: Option<CacheKey>,
     lines: Vec<MdLine>,
+    /// Set when the last layout looked up local images: their files are
+    /// re-checked (and a changed or newly created picture picked up) once
+    /// this is older than [`IMAGE_RECHECK`].
+    images_checked_at: Option<std::time::Instant>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CacheKey {
+    content: u64,
+    width: usize,
+    theme: u64,
+    image_generation: u64,
+}
+
+/// How often a layout that references local images re-checks the files.
+const IMAGE_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl MarkdownCache {
     pub fn get_or_render(
@@ -963,8 +1017,9 @@ impl MarkdownCache {
     }
 
     /// Like [`MarkdownCache::get_or_render`] for callers that already have a
-    /// cheap content key (e.g. a document id + edit version); `src` is only
-    /// called on a miss.
+    /// cheap content key; it must cover everything that changes the output
+    /// besides width, theme and `base_dir`'s images (e.g. a document id,
+    /// edit version and file path). `src` is only called on a miss.
     pub fn get_or_render_with(
         &mut self,
         content_key: u64,
@@ -974,19 +1029,36 @@ impl MarkdownCache {
         src: impl FnOnce() -> String,
     ) -> &[MdLine] {
         let images_on = crate::ui::image::supports_kitty_graphics();
-        // Re-lay out when a pending image finishes loading.
-        let generation = if images_on {
-            crate::ui::image::virtual_images_generation()
-        } else {
-            0
+        let key = CacheKey {
+            content: content_key,
+            width,
+            theme: theme.fingerprint(),
+            // Re-lay out when a pending image finishes loading.
+            image_generation: if images_on {
+                crate::ui::image::virtual_images_generation()
+            } else {
+                0
+            },
         };
-        let key = (content_key, width, generation);
-        if self.key != Some(key) {
-            let langs = LanguageRegistry::new();
-            let lookup = |url: &str| kitty_image_lookup(base_dir, url);
+        let recheck_images = self
+            .images_checked_at
+            .is_some_and(|at| at.elapsed() >= IMAGE_RECHECK);
+        if self.key != Some(key) || recheck_images {
+            let looked_up = std::cell::Cell::new(false);
+            let lookup = |url: &str| {
+                looked_up.set(true);
+                kitty_image_lookup(base_dir, url)
+            };
             let images: Option<ImageLookup> = if images_on { Some(&lookup) } else { None };
-            self.lines = render_markdown_with_images(&src(), width, theme, &langs, images);
+            self.lines = render_markdown_with_images(
+                &src(),
+                width,
+                theme,
+                LanguageRegistry::shared(),
+                images,
+            );
             self.key = Some(key);
+            self.images_checked_at = looked_up.get().then(std::time::Instant::now);
         }
         &self.lines
     }
@@ -1014,9 +1086,9 @@ fn kitty_image_lookup(base_dir: Option<&Path>, url: &str) -> Option<ImageInfo> {
     if !crate::ui::image::is_image_path(&path) {
         return None;
     }
-    let (id, data) = crate::ui::image::virtual_image(&path)?;
+    let (key, data) = crate::ui::image::virtual_image(&path)?;
     Some(ImageInfo {
-        id,
+        key,
         width: data.width,
         height: data.height,
     })
@@ -1240,7 +1312,7 @@ mod tests {
         let langs = LanguageRegistry::new();
         let lookup = |url: &str| {
             (url == "pic.png").then_some(ImageInfo {
-                id: 0x01_0203,
+                key: 77,
                 width: 40,
                 height: 20,
             })
@@ -1249,10 +1321,12 @@ mod tests {
         let lines = render_markdown_with_images(src, 10, &theme, &langs, Some(&lookup));
         let image_rows: Vec<&MdLine> = lines.iter().filter(|l| l.image.is_some()).collect();
         // 40x20 px into 10 cols: 10 cols x 2.5 -> 2 rows (cells ~2:1).
+        let id = crate::ui::image::sized_image_id(77, 10, 2);
         assert_eq!(
             image_rows[0].image,
             Some(MdImageRef {
-                id: 0x01_0203,
+                key: 77,
+                id,
                 cols: 10,
                 rows: 2
             })
@@ -1260,10 +1334,7 @@ mod tests {
         assert_eq!(image_rows.len(), 2);
         let row1 = &image_rows[1].spans[0];
         assert!(row1.placeholder);
-        assert_eq!(
-            row1.style.fg,
-            Some(crate::ui::image::placeholder_color(0x01_0203))
-        );
+        assert_eq!(row1.style.fg, Some(crate::ui::image::placeholder_color(id)));
         assert_eq!(
             row1.text,
             (0..10)
@@ -1275,6 +1346,68 @@ mod tests {
         let text: Vec<String> = lines.iter().map(MdLine::text).collect();
         assert!(text.iter().any(|t| t.contains("[image:")), "{text:?}");
         assert_eq!(image_rows.len(), 2, "inline image added no rows");
+    }
+
+    #[test]
+    fn one_image_at_two_widths_gets_two_terminal_ids() {
+        let theme = Theme::dark();
+        let langs = LanguageRegistry::new();
+        let lookup = |_: &str| {
+            Some(ImageInfo {
+                key: 5,
+                width: 400,
+                height: 100,
+            })
+        };
+        let image_at = |w: usize| {
+            render_markdown_with_images("![a](p.png)", w, &theme, &langs, Some(&lookup))[0]
+                .image
+                .unwrap()
+        };
+        let (narrow, wide) = (image_at(20), image_at(40));
+        assert_eq!((narrow.key, wide.key), (5, 5));
+        assert_ne!(narrow.id, wide.id);
+    }
+
+    #[test]
+    fn tabs_in_code_blocks_keep_highlights_aligned() {
+        let theme = Theme::dark();
+        let langs = LanguageRegistry::new();
+        let lines = render_markdown("```rust\n\tlet x = \"s\";\n```\n", 40, &theme, &langs);
+        assert_eq!(lines[0].text(), "     let x = \"s\";");
+        let find = |t: &str| lines[0].spans.iter().find(|s| s.text == t).map(|s| s.style);
+        let keyword = find("let").expect("`let` is its own span");
+        let string = find("\"s\"").expect("string literal is its own span");
+        assert!(keyword.fg.is_some() && string.fg.is_some());
+        assert_ne!(keyword.fg, string.fg);
+    }
+
+    #[test]
+    fn table_too_narrow_for_borders_becomes_text() {
+        let rows = render(
+            "| a | b | c | d |\n|---|---|---|---|\n| 1 | 2 | 3 | 4 |\n",
+            10,
+        );
+        assert!(rows.iter().all(|r| display_width(r) <= 10), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.contains('┌')), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("1 │ 2")), "{rows:?}");
+    }
+
+    #[test]
+    fn cache_relayouts_on_theme_change() {
+        let mut cache = MarkdownCache::default();
+        let src = vec!["# Hi".to_string()];
+        let dark = Theme::dark();
+        let fg_dark = cache.get_or_render(&src, 20, &dark, None)[0].spans[0]
+            .style
+            .fg;
+        let light = Theme::gargo_light();
+        let fg_light = cache.get_or_render(&src, 20, &light, None)[0].spans[0]
+            .style
+            .fg;
+        assert_eq!(fg_dark, Some(dark.ui.accent));
+        assert_eq!(fg_light, Some(light.ui.accent));
+        assert_ne!(dark.fingerprint(), light.fingerprint());
     }
 
     #[test]

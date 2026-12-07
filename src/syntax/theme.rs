@@ -688,6 +688,26 @@ impl Theme {
         self.markdown_link_hover_selected_bg
     }
 
+    /// Hash of everything that affects rendered colors, so caches of styled
+    /// output can tell when the theme changed under them.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}", self.ui).hash(&mut h);
+        let mut mappings: Vec<_> = self.mappings.iter().collect();
+        mappings.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, style) in mappings {
+            name.hash(&mut h);
+            format!("{style:?}").hash(&mut h);
+        }
+        format!(
+            "{:?}{:?}",
+            self.markdown_link_hover_bg, self.markdown_link_hover_selected_bg
+        )
+        .hash(&mut h);
+        h.finish()
+    }
+
     /// Look up style for a capture name, with hierarchical fallback.
     /// e.g. "function.method" → try "function.method" → "function"
     pub fn style_for_capture(&self, capture_name: &str) -> Option<&Style> {

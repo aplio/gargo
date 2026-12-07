@@ -75,6 +75,7 @@ fn main() {
     }
     let mut stdout = gargo::terminal::setup();
     let result = app.run(&mut stdout);
+    app.release_terminal_images(&mut stdout);
     gargo::terminal::teardown(stdout);
 
     if let Err(e) = result {

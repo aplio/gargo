@@ -204,6 +204,13 @@ impl LanguageRegistry {
             .find(|lang| lang.extensions.contains(&ext))
     }
 
+    /// A process-wide registry for callers that only look languages up
+    /// (building one allocates the whole language table).
+    pub fn shared() -> &'static LanguageRegistry {
+        static SHARED: std::sync::OnceLock<LanguageRegistry> = std::sync::OnceLock::new();
+        SHARED.get_or_init(LanguageRegistry::new)
+    }
+
     /// Language for a Markdown code-fence info string such as `rust`, `py`
     /// or `TypeScript`: matched against language names, extensions and a
     /// few common aliases, case-insensitively.

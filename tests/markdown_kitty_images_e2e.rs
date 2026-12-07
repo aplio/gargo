@@ -12,7 +12,7 @@ use gargo::input::chord::KeyState;
 use gargo::syntax::theme::Theme;
 use gargo::ui::framework::component::RenderContext;
 use gargo::ui::framework::compositor::Compositor;
-use gargo::ui::image::{PLACEHOLDER, placeholder_color, virtual_image_id};
+use gargo::ui::image::{PLACEHOLDER, placeholder_color};
 use gargo::ui::overlays::explorer::Explorer;
 
 const COLS: usize = 120;
@@ -73,12 +73,21 @@ fn render_until_placeholders(
     panic!("no placeholder cells rendered; last output:\n{all}");
 }
 
-fn assert_image_frame(all: &str, screen: &str, pic: &Path) {
-    let id = virtual_image_id(pic);
-    assert!(
-        all.contains(&format!("a=T,U=1,i={id},p=1,")),
-        "image not transmitted as a virtual placement"
-    );
+/// Id of the (single) image transmitted as a virtual placement.
+fn transmitted_id(all: &str) -> u32 {
+    let start = all
+        .find("a=T,U=1,i=")
+        .expect("image not transmitted as a virtual placement")
+        + "a=T,U=1,i=".len();
+    let digits: String = all[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().unwrap()
+}
+
+fn assert_image_frame(all: &str, screen: &str) -> u32 {
+    let id = transmitted_id(all);
     let (r, g, b) = rgb(id);
     assert!(
         all.contains(&format!("38;2;{r};{g};{b}")),
@@ -94,6 +103,7 @@ fn assert_image_frame(all: &str, screen: &str, pic: &Path) {
         !shown.contains("[image: red box]"),
         "fell back to text:\n{shown}"
     );
+    id
 }
 
 fn rgb(id: u32) -> (u8, u8, u8) {
@@ -105,7 +115,7 @@ fn rgb(id: u32) -> (u8, u8, u8) {
 
 #[test]
 fn explorer_markdown_preview_shows_kitty_placeholder_image() {
-    let (dir, pic) = setup("explorer");
+    let (dir, _pic) = setup("explorer");
     let mut explorer = Explorer::new(dir.clone(), &dir, &HashMap::new());
     explorer.select_by_name("doc.md");
     explorer.set_preview_mode(true);
@@ -114,18 +124,24 @@ fn explorer_markdown_preview_shows_kitty_placeholder_image() {
     compositor.open_explorer(explorer);
 
     let (all, last) = render_until_placeholders(&mut compositor, &editor, &dir);
-    assert_image_frame(&all, &last, &pic);
+    let id = assert_image_frame(&all, &last);
 
     // Sent once: later frames reuse the terminal's copy.
     let next = frame(&mut compositor, &editor, &dir);
     assert!(!next.contains("a=T,U=1"), "image re-transmitted");
+
+    // Exiting frees the terminal's copy.
+    let mut out = Vec::new();
+    compositor.release_virtual_images(&mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains(&format!("a=d,d=I,i={id}")), "{out:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn live_markdown_preview_shows_kitty_placeholder_image() {
-    let (dir, pic) = setup("live");
+    let (dir, _pic) = setup("live");
     let mut editor = Editor::new();
     editor.open_file(dir.join("doc.md").to_str().unwrap());
     let buffer_id = editor.active_buffer().id;
@@ -136,7 +152,46 @@ fn live_markdown_preview_shows_kitty_placeholder_image() {
         .unwrap();
 
     let (all, last) = render_until_placeholders(&mut compositor, &editor, &dir);
-    assert_image_frame(&all, &last, &pic);
+    assert_image_frame(&all, &last);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn image_created_after_the_preview_opened_appears() {
+    let (dir, pic) = setup("late");
+    std::fs::remove_file(&pic).unwrap();
+    let mut explorer = Explorer::new(dir.clone(), &dir, &HashMap::new());
+    explorer.select_by_name("doc.md");
+    explorer.set_preview_mode(true);
+    let editor = Editor::new();
+    let mut compositor = Compositor::new();
+    compositor.open_explorer(explorer);
+
+    let mut seen_text = false;
+    for _ in 0..100 {
+        let f = frame(&mut compositor, &editor, &dir);
+        seen_text |= f.contains("[image: red box]");
+        if seen_text {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(seen_text, "missing image should show as text first");
+
+    // The file appears; the preview re-checks it and shows the picture.
+    image::RgbImage::from_pixel(160, 20, image::Rgb([0, 90, 200]))
+        .save(&pic)
+        .unwrap();
+    let mut shown = false;
+    for _ in 0..500 {
+        if frame(&mut compositor, &editor, &dir).contains(PLACEHOLDER) {
+            shown = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(shown, "image created later never replaced the text");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

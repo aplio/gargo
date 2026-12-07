@@ -18,19 +18,55 @@ pub struct ImageRenderRequest {
 }
 
 /// Compute cell dimensions for an image so it fits within `(max_cols, max_rows)`
-/// while preserving aspect ratio. Assumes a terminal cell is roughly twice as
-/// tall as it is wide (typical for monospace fonts).
+/// while preserving aspect ratio, using the terminal's measured cell shape
+/// ([`cell_aspect_ratio`]).
 pub fn fit_cells(img_w: u32, img_h: u32, max_cols: u16, max_rows: u16) -> (u16, u16) {
+    fit_cells_with_ratio(img_w, img_h, max_cols, max_rows, cell_aspect_ratio())
+}
+
+/// [`fit_cells`] for a given cell height/width ratio.
+pub fn fit_cells_with_ratio(
+    img_w: u32,
+    img_h: u32,
+    max_cols: u16,
+    max_rows: u16,
+    cell_ratio: f64,
+) -> (u16, u16) {
     if img_w == 0 || img_h == 0 || max_cols == 0 || max_rows == 0 {
         return (max_cols.max(1), max_rows.max(1));
     }
-    const CELL_HEIGHT_RATIO: f64 = 2.0;
     let avail_w = max_cols as f64;
-    let avail_h = max_rows as f64 * CELL_HEIGHT_RATIO;
+    let avail_h = max_rows as f64 * cell_ratio;
     let scale = (avail_w / img_w as f64).min(avail_h / img_h as f64);
     let cols = (img_w as f64 * scale).floor().max(1.0) as u16;
-    let rows = (img_h as f64 * scale / CELL_HEIGHT_RATIO).floor().max(1.0) as u16;
+    let rows = (img_h as f64 * scale / cell_ratio).floor().max(1.0) as u16;
     (cols.min(max_cols), rows.min(max_rows))
+}
+
+/// Height/width of one terminal cell, from the window's pixel size
+/// (`TIOCGWINSZ`). Falls back to 2.0 (typical monospace) when the terminal
+/// doesn't report pixels. Measured once: the shape of a cell doesn't change
+/// with the window size.
+pub fn cell_aspect_ratio() -> f64 {
+    const FALLBACK: f64 = 2.0;
+    if cfg!(test) {
+        return FALLBACK;
+    }
+    static CACHED: OnceLock<f64> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        crossterm::terminal::window_size()
+            .ok()
+            .and_then(|ws| cell_ratio_from_pixels(ws.columns, ws.rows, ws.width, ws.height))
+            .unwrap_or(FALLBACK)
+    })
+}
+
+fn cell_ratio_from_pixels(cols: u16, rows: u16, px_w: u16, px_h: u16) -> Option<f64> {
+    if cols == 0 || rows == 0 || px_w == 0 || px_h == 0 {
+        return None;
+    }
+    let ratio = (f64::from(px_h) / f64::from(rows)) / (f64::from(px_w) / f64::from(cols));
+    (0.8..=4.0).contains(&ratio).then_some(ratio)
 }
 
 pub fn is_image_path(path: &Path) -> bool {
@@ -45,30 +81,35 @@ pub fn is_image_path(path: &Path) -> bool {
 
 pub fn supports_kitty_graphics() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        if let Ok(v) = std::env::var("GARGO_DISABLE_IMAGES")
-            && (v == "1" || v.eq_ignore_ascii_case("true"))
-        {
-            return false;
-        }
-        if std::env::var("GARGO_FORCE_IMAGES")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        {
-            return true;
-        }
-        let term = std::env::var("TERM").unwrap_or_default();
-        let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
-        std::env::var("KITTY_WINDOW_ID").is_ok()
-            || term == "xterm-kitty"
-            || term == "xterm-ghostty"
-            || term.contains("kitty")
-            || term.contains("ghostty")
-            || term_program.eq_ignore_ascii_case("ghostty")
-            || term_program.eq_ignore_ascii_case("wezterm")
-            || std::env::var("WEZTERM_PANE").is_ok()
-            || std::env::var("GHOSTTY_RESOURCES_DIR").is_ok()
-            || std::env::var("GHOSTTY_BIN_DIR").is_ok()
-    })
+    *CACHED.get_or_init(|| kitty_graphics_from_env(&|name| std::env::var(name).ok()))
+}
+
+/// Capability decision from environment variables (`var` reads one).
+fn kitty_graphics_from_env(var: &dyn Fn(&str) -> Option<String>) -> bool {
+    let flag = |name: &str| var(name).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if flag("GARGO_DISABLE_IMAGES") {
+        return false;
+    }
+    if flag("GARGO_FORCE_IMAGES") {
+        return true;
+    }
+    let set = |name: &str| var(name).is_some();
+    let term = var("TERM").unwrap_or_default();
+    let term_program = var("TERM_PROGRAM").unwrap_or_default();
+    // Rex (libghostty based) keeps TERM=xterm-256color, so it is recognized
+    // by its own variables.
+    let rex = term_program.eq_ignore_ascii_case("rex")
+        || term.contains("rex")
+        || set("REX_BLOCK")
+        || set("REX_SESSION");
+    rex || set("KITTY_WINDOW_ID")
+        || term.contains("kitty")
+        || term.contains("ghostty")
+        || term_program.eq_ignore_ascii_case("ghostty")
+        || term_program.eq_ignore_ascii_case("wezterm")
+        || set("WEZTERM_PANE")
+        || set("GHOSTTY_RESOURCES_DIR")
+        || set("GHOSTTY_BIN_DIR")
 }
 
 fn in_tmux() -> bool {
@@ -567,17 +608,24 @@ pub fn placeholder_id(color: crossterm::style::Color) -> Option<u32> {
     }
 }
 
-/// Stable image id for a file: 24-bit, never 0 (invalid) or 1 (the
-/// explorer's direct-placement image).
-pub fn virtual_image_id(path: &Path) -> u32 {
+/// Identifies one version of an image file (path, modification time and
+/// size), so a replaced file gets a new key and is loaded and sent afresh.
+pub type ImageKey = u64;
+
+/// Terminal image id for `key` laid out at `cols` x `rows` cells: 24-bit,
+/// never 0 (invalid) or 1 (the explorer's direct-placement image). Each size
+/// gets its own id, so two panes showing one picture at different widths
+/// never fight over a single placement.
+pub fn sized_image_id(key: ImageKey, cols: u16, rows: u16) -> u32 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut h);
+    (key, cols, rows).hash(&mut h);
     (h.finish() % ((1 << 24) - 2)) as u32 + 2
 }
 
 /// Transmit `image` and create its virtual placement (`p=1`) sized
-/// `cols` x `rows` cells. Re-sending replaces both.
+/// `cols` x `rows` cells. Ids are per size ([`sized_image_id`]), so one
+/// placement per image is all a placeholder cell can refer to.
 pub fn transmit_virtual_image<W: Write>(
     stdout: &mut W,
     id: u32,
@@ -610,30 +658,46 @@ pub fn transmit_virtual_image<W: Write>(
     Ok(())
 }
 
-/// Resize the virtual placement of an already transmitted image.
-pub fn place_virtual_image<W: Write>(
-    stdout: &mut W,
-    id: u32,
-    cols: u16,
-    rows: u16,
-) -> io::Result<()> {
-    let inner = format!("\x1b_Ga=p,U=1,i={id},p=1,c={cols},r={rows},q=2\x1b\\");
+/// Free a placeholder image (and its placement) in the terminal.
+pub fn delete_virtual_image<W: Write>(stdout: &mut W, id: u32) -> io::Result<()> {
+    let inner = format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
     stdout.write_all(wrap_for_tmux(&inner).as_bytes())
 }
 
-/// Image data, transmission state and sizes for placeholder images. Images
-/// load on background threads; `generation` bumps whenever one finishes so
-/// cached layouts know to re-render.
+/// Modification time and size of a file, or `None` when it can't be read.
+type FileStamp = Option<(Option<std::time::SystemTime>, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+fn image_key(path: &Path, stamp: &FileStamp) -> ImageKey {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (path, stamp).hash(&mut h);
+    h.finish()
+}
+
+/// Decoded placeholder images. Images load on background threads;
+/// `generation` bumps whenever one finishes so cached layouts re-render.
 #[derive(Default)]
 struct VirtualImageStore {
     by_path: std::collections::HashMap<PathBuf, VirtualSlot>,
-    by_id: std::collections::HashMap<u32, Arc<EncodedImage>>,
+    by_key: std::collections::HashMap<ImageKey, Arc<EncodedImage>>,
     generation: u64,
 }
 
-enum VirtualSlot {
+struct VirtualSlot {
+    /// File state this slot describes; a different stamp means the file was
+    /// created, replaced or removed since, and the slot is stale.
+    stamp: FileStamp,
+    state: VirtualState,
+}
+
+enum VirtualState {
     Loading,
-    Ready(u32, Arc<EncodedImage>),
+    Ready(ImageKey, Arc<EncodedImage>),
     Failed,
 }
 
@@ -642,18 +706,45 @@ fn virtual_store() -> &'static std::sync::Mutex<VirtualImageStore> {
     STORE.get_or_init(Default::default)
 }
 
-/// The decoded image at `path` with its placeholder id, or `None` while it
-/// loads (a background load is started on first request) or if it failed.
-pub fn virtual_image(path: &Path) -> Option<(u32, Arc<EncodedImage>)> {
+/// The decoded image at `path` with its content key, or `None` while it
+/// loads or when it can't be decoded. A file that appears, changes or
+/// disappears after a lookup is picked up by the next lookup.
+pub fn virtual_image(path: &Path) -> Option<(ImageKey, Arc<EncodedImage>)> {
+    let stamp = file_stamp(path);
     let mut store = virtual_store().lock().ok()?;
-    match store.by_path.get(path) {
-        Some(VirtualSlot::Ready(id, data)) => return Some((*id, data.clone())),
-        Some(_) => return None,
-        None => {}
+    if let Some(slot) = store.by_path.get(path)
+        && slot.stamp == stamp
+    {
+        return match &slot.state {
+            VirtualState::Ready(key, data) => Some((*key, data.clone())),
+            _ => None,
+        };
     }
-    store
-        .by_path
-        .insert(path.to_path_buf(), VirtualSlot::Loading);
+    // New or stale: drop the old decode and load the current file.
+    if let Some(VirtualSlot {
+        state: VirtualState::Ready(old, _),
+        ..
+    }) = store.by_path.remove(path)
+    {
+        store.by_key.remove(&old);
+    }
+    if stamp.is_none() {
+        store.by_path.insert(
+            path.to_path_buf(),
+            VirtualSlot {
+                stamp,
+                state: VirtualState::Failed,
+            },
+        );
+        return None;
+    }
+    store.by_path.insert(
+        path.to_path_buf(),
+        VirtualSlot {
+            stamp,
+            state: VirtualState::Loading,
+        },
+    );
     drop(store);
     let path = path.to_path_buf();
     std::thread::spawn(move || {
@@ -661,23 +752,31 @@ pub fn virtual_image(path: &Path) -> Option<(u32, Arc<EncodedImage>)> {
         let Ok(mut store) = virtual_store().lock() else {
             return;
         };
-        let slot = match loaded {
+        // The file changed again while decoding: a newer load owns the slot.
+        if store
+            .by_path
+            .get(&path)
+            .is_none_or(|slot| slot.stamp != stamp)
+        {
+            return;
+        }
+        let state = match loaded {
             Some(data) => {
-                let id = virtual_image_id(&path);
-                store.by_id.insert(id, data.clone());
-                VirtualSlot::Ready(id, data)
+                let key = image_key(&path, &stamp);
+                store.by_key.insert(key, data.clone());
+                VirtualState::Ready(key, data)
             }
-            None => VirtualSlot::Failed,
+            None => VirtualState::Failed,
         };
-        store.by_path.insert(path, slot);
+        store.by_path.insert(path, VirtualSlot { stamp, state });
         store.generation += 1;
     });
     None
 }
 
-/// Data of a loaded placeholder image by id.
-pub fn virtual_image_by_id(id: u32) -> Option<Arc<EncodedImage>> {
-    virtual_store().lock().ok()?.by_id.get(&id).cloned()
+/// Data of a loaded placeholder image by content key.
+pub fn virtual_image_data(key: ImageKey) -> Option<Arc<EncodedImage>> {
+    virtual_store().lock().ok()?.by_key.get(&key).cloned()
 }
 
 /// Bumps each time a placeholder image finishes loading.
@@ -699,6 +798,84 @@ mod tests {
         assert!(is_image_path(Path::new("a.webp")));
         assert!(!is_image_path(Path::new("a.txt")));
         assert!(!is_image_path(Path::new("noext")));
+    }
+
+    #[test]
+    fn kitty_graphics_detection() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let detect =
+            |pairs: &'static [(&'static str, &'static str)]| kitty_graphics_from_env(&env(pairs));
+        // Rex keeps a generic TERM.
+        assert!(detect(&[
+            ("TERM", "xterm-256color"),
+            ("TERM_PROGRAM", "rex")
+        ]));
+        assert!(detect(&[("TERM", "xterm-rex")]));
+        assert!(detect(&[
+            ("TERM", "xterm-256color"),
+            ("REX_BLOCK", "block:1")
+        ]));
+        assert!(detect(&[("REX_SESSION", "s")]));
+        assert!(detect(&[("TERM", "xterm-kitty")]));
+        assert!(detect(&[("TERM_PROGRAM", "WezTerm")]));
+        assert!(!detect(&[
+            ("TERM", "xterm-256color"),
+            ("TERM_PROGRAM", "Apple_Terminal")
+        ]));
+        assert!(!detect(&[
+            ("TERM_PROGRAM", "rex"),
+            ("GARGO_DISABLE_IMAGES", "1")
+        ]));
+        assert!(detect(&[("TERM", "dumb"), ("GARGO_FORCE_IMAGES", "true")]));
+    }
+
+    #[test]
+    fn cell_ratio_from_window_pixels() {
+        // 100x40 cells over 800x800 px: 8x20 px cells.
+        assert_eq!(cell_ratio_from_pixels(100, 40, 800, 800), Some(2.5));
+        assert_eq!(cell_ratio_from_pixels(100, 40, 0, 0), None);
+        assert_eq!(
+            cell_ratio_from_pixels(100, 40, 800, 100),
+            None,
+            "implausible"
+        );
+        assert_eq!(fit_cells_with_ratio(100, 100, 10, 10, 1.0), (10, 10));
+        assert_eq!(fit_cells_with_ratio(100, 100, 10, 10, 2.0), (10, 5));
+    }
+
+    #[test]
+    fn virtual_image_reloads_when_the_file_changes() {
+        let dir = std::env::temp_dir().join("gargo_test_virtual_image_reload");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pic.png");
+        let wait = |path: &Path| {
+            for _ in 0..500 {
+                if let Some(found) = virtual_image(path) {
+                    return Some(found);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            None
+        };
+        // Missing file: no image, but a later write is picked up.
+        assert!(virtual_image(&path).is_none());
+        image::RgbImage::new(4, 2).save(&path).unwrap();
+        let (key1, data1) = wait(&path).expect("loads once created");
+        assert_eq!((data1.width, data1.height), (4, 2));
+        image::RgbImage::new(6, 3).save(&path).unwrap();
+        let (key2, data2) = wait(&path).expect("reloads after change");
+        assert_ne!(key1, key2);
+        assert_eq!((data2.width, data2.height), (6, 3));
+        assert!(virtual_image_data(key1).is_none(), "old decode dropped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -734,8 +911,9 @@ mod tests {
         for id in [2u32, 0x00ab_cdef, (1 << 24) - 1] {
             assert_eq!(placeholder_id(placeholder_color(id)), Some(id));
         }
-        let id = virtual_image_id(Path::new("/a/b.png"));
+        let id = sized_image_id(7, 10, 4);
         assert!((2..(1 << 24)).contains(&id));
+        assert_ne!(id, sized_image_id(7, 12, 5), "sizes get distinct ids");
     }
 
     #[test]
@@ -750,11 +928,7 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("a=T,U=1,i=42,p=1,c=10,r=4"), "{s}");
         let mut out = Vec::new();
-        place_virtual_image(&mut out, 42, 8, 3).unwrap();
-        assert!(
-            String::from_utf8(out)
-                .unwrap()
-                .contains("a=p,U=1,i=42,p=1,c=8,r=3")
-        );
+        delete_virtual_image(&mut out, 42).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("a=d,d=I,i=42"));
     }
 }

@@ -2279,6 +2279,11 @@ impl App {
         }
     }
 
+    /// Free the images Markdown previews left in the terminal (on exit).
+    pub fn release_terminal_images(&mut self, stdout: &mut impl std::io::Write) {
+        let _ = self.compositor.release_virtual_images(stdout);
+    }
+
     pub fn dispatch_action(&mut self, action: Action) -> bool {
         self.dispatch(action)
     }

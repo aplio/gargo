@@ -193,3 +193,60 @@ fn toggle_action_via_app_reports_state_and_rejects_non_markdown() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn markdown_preview_sync_counts_soft_wrapped_rows() {
+    let mut content = String::from("# Wrapped\n\n");
+    for k in 0..12 {
+        content.push_str(&format!("P{k} {}\n\n", "word ".repeat(30)));
+    }
+    let (dir, file) = setup("wrap", &content);
+    let mut editor = Editor::new();
+    editor.open_file(file.to_str().unwrap());
+    let buffer_id = editor.active_buffer().id;
+    let mut compositor = Compositor::new();
+    compositor.set_focused_buffer(buffer_id);
+    compositor
+        .toggle_markdown_preview(buffer_id, COLS, ROWS)
+        .unwrap();
+
+    // Cursor on paragraph P3: with soft wrap each paragraph above takes
+    // several screen rows, so its logical line number is far from its row.
+    let doc = editor.active_buffer_mut();
+    let line = 2 + 3 * 2;
+    doc.cursors = vec![doc.rope.line_to_char(line)];
+    doc.scroll_offset = 0;
+
+    let config = Config {
+        wrap: true,
+        ..Config::default()
+    };
+    let theme = Theme::dark();
+    let key_state = KeyState::Normal;
+    let ctx = RenderContext::new(
+        COLS, ROWS, &editor, &theme, &key_state, &config, &dir, false, false,
+    );
+    let mut out = Vec::new();
+    compositor.render(&ctx, &mut out).unwrap();
+    let rows = support::render_snapshot::ansi_bytes_to_rows(&out, COLS, ROWS);
+
+    let row_of = |half: &dyn Fn(&str) -> String| {
+        rows.iter()
+            .position(|r| half(r).contains("P3 word"))
+            .unwrap_or_else(|| panic!("P3 not visible:\n{}", rows.join("\n")))
+    };
+    let left = row_of(&|r: &str| r.chars().take(COLS / 2).collect());
+    let right = row_of(&|r: &str| r.chars().skip(COLS / 2).collect());
+    assert!(
+        left > line,
+        "source should wrap ({left} rows vs line {line})"
+    );
+    assert_eq!(
+        left,
+        right,
+        "preview block not level with cursor:\n{}",
+        rows.join("\n")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

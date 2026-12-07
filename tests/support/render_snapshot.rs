@@ -135,7 +135,15 @@ fn apply_ansi_bytes_to_screen(screen: &mut [Vec<char>], bytes: &[u8], cols: usiz
     while i < bytes.len() {
         match bytes[i] {
             b'\x1b' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                if i + 1 < bytes.len() && matches!(bytes[i + 1], b'_' | b'P') {
+                    // APC (kitty graphics) / DCS (tmux passthrough): skip to
+                    // the string terminator ESC \ without drawing anything.
+                    let mut j = i + 2;
+                    while j + 1 < bytes.len() && !(bytes[j] == b'\x1b' && bytes[j + 1] == b'\\') {
+                        j += 1;
+                    }
+                    i = j + 2;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
                     if let Some((next, final_byte, params)) = parse_csi(bytes, i + 2) {
                         if final_byte == b'H' || final_byte == b'f' {
                             let (row, col) = parse_cursor_position(params);
@@ -168,6 +176,11 @@ fn apply_ansi_bytes_to_screen(screen: &mut [Vec<char>], bytes: &[u8], cols: usiz
             _ => {
                 let s = std::str::from_utf8(&bytes[i..]).expect("valid utf-8 render output");
                 let ch = s.chars().next().expect("char exists");
+                // Combining marks attach to the previous cell.
+                if unicode_width::UnicodeWidthChar::width(ch) == Some(0) {
+                    i += ch.len_utf8();
+                    continue;
+                }
                 if cursor_y < rows && cursor_x < cols {
                     screen[cursor_y][cursor_x] = ch;
                 }

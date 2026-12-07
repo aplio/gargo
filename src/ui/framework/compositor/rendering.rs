@@ -87,10 +87,14 @@ impl Compositor {
                     ctx.config.wrap,
                 );
                 explorer_image_request = explorer.take_pending_image_request();
+                let refs = explorer.take_virtual_image_refs();
+                self.pending_virtual_images.extend(refs);
             } else {
                 self.render_windows(ctx);
             }
         }
+        // Send placeholder images before the cells that show them.
+        self.flush_virtual_images(stdout)?;
 
         // Status bar always renders full width
         self.status_bar.render(ctx, &mut self.current);

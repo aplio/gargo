@@ -5,6 +5,8 @@
 //! result is valid for the `width` it was computed for.
 
 use comrak::nodes::{AstNode, ListType, NodeValue, TableAlignment};
+use std::path::Path;
+
 use comrak::{Arena, Options, parse_document};
 use crossterm::style::Color;
 
@@ -19,7 +21,35 @@ use crate::ui::text::{char_display_width, display_width, truncate_to_width};
 pub struct MdSpan {
     pub text: String,
     pub style: CellStyle,
+    /// Kitty Unicode-placeholder cells: each grapheme (U+10EEEE plus row and
+    /// column marks) fills exactly one cell and must be written whole.
+    pub placeholder: bool,
 }
+
+/// Size and id of an image a caller can show through kitty placeholders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The placeholder grid an image row belongs to: the terminal needs the
+/// image transmitted with this id and size before the cells resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MdImageRef {
+    pub id: u32,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Resolves an image URL from the document to a displayable image, or
+/// `None` to fall back to the `[image: alt]` text.
+pub type ImageLookup<'a> = &'a dyn Fn(&str) -> Option<ImageInfo>;
+
+/// Tallest an image may be laid out, in rows, so one picture doesn't push
+/// the rest of a preview off screen.
+const MAX_IMAGE_ROWS: usize = 20;
 
 /// One screen row of rendered Markdown. `fill` styles the columns after the
 /// last span (code blocks paint their background to the full width).
@@ -31,6 +61,8 @@ pub struct MdLine {
     /// the exact line inside code blocks and tables). Used to keep a
     /// preview scrolled in step with the editor cursor.
     pub src_line: usize,
+    /// Set on rows made of placeholder cells.
+    pub image: Option<MdImageRef>,
 }
 
 impl MdLine {
@@ -63,6 +95,18 @@ pub fn render_markdown(
     theme: &Theme,
     langs: &LanguageRegistry,
 ) -> Vec<MdLine> {
+    render_markdown_with_images(src, width, theme, langs, None)
+}
+
+/// Like [`render_markdown`], laying out paragraphs that hold a single image
+/// as kitty placeholder rows when `images` resolves the image.
+pub fn render_markdown_with_images(
+    src: &str,
+    width: usize,
+    theme: &Theme,
+    langs: &LanguageRegistry,
+    images: Option<ImageLookup>,
+) -> Vec<MdLine> {
     let width = width.max(1);
     let arena = Arena::new();
     let root = parse_document(&arena, src, &comrak_options());
@@ -73,6 +117,7 @@ pub fn render_markdown(
         theme,
         langs,
         src_line: 0,
+        images,
     };
     r.blocks(root, &[], &[], false, 0);
     // Drop trailing blank rows left by block spacing.
@@ -137,13 +182,30 @@ struct Renderer<'t> {
     langs: &'t LanguageRegistry,
     /// Source line stamped onto rows as they are pushed.
     src_line: usize,
+    images: Option<ImageLookup<'t>>,
 }
 
 fn span(text: impl Into<String>, style: CellStyle) -> MdSpan {
     MdSpan {
         text: text.into(),
         style,
+        placeholder: false,
     }
+}
+
+/// URL of the image when `node` (a paragraph) holds one image and nothing
+/// but whitespace around it.
+fn sole_image_url<'a>(node: &'a AstNode<'a>) -> Option<String> {
+    let mut url = None;
+    for child in node.children() {
+        match &child.data.borrow().value {
+            NodeValue::Image(link) if url.is_none() => url = Some(link.url.clone()),
+            NodeValue::SoftBreak | NodeValue::LineBreak => {}
+            NodeValue::Text(t) if t.trim().is_empty() => {}
+            _ => return None,
+        }
+    }
+    url
 }
 
 fn spans_width(spans: &[MdSpan]) -> usize {
@@ -158,6 +220,7 @@ impl<'t> Renderer<'t> {
             spans: line,
             fill,
             src_line: self.src_line,
+            image: None,
         });
     }
 
@@ -215,6 +278,11 @@ impl<'t> Renderer<'t> {
         self.src_line = start_line.saturating_sub(1);
         match value {
             NodeValue::Paragraph => {
+                if let Some(url) = sole_image_url(node)
+                    && self.image_block(&url, first, rest)
+                {
+                    return;
+                }
                 let runs = self.inlines(node, self.styles.base);
                 self.wrap_runs(&runs, first, rest);
             }
@@ -369,6 +437,53 @@ impl<'t> Renderer<'t> {
                 self.push_line(&f, Vec::new(), CellStyle::default());
             }
         }
+    }
+
+    /// Lay out a standalone image as placeholder rows. Returns false when
+    /// the image can't be shown (no lookup, unresolved, not loaded yet).
+    fn image_block(&mut self, url: &str, first: &[MdSpan], rest: &[MdSpan]) -> bool {
+        let Some(info) = self.images.and_then(|lookup| lookup(url)) else {
+            return false;
+        };
+        let avail = self
+            .width
+            .saturating_sub(spans_width(rest))
+            .min(crate::ui::image::PLACEHOLDER_MAX_CELLS);
+        if avail == 0 {
+            return false;
+        }
+        let (cols, rows) = crate::ui::image::fit_cells(
+            info.width,
+            info.height,
+            avail as u16,
+            MAX_IMAGE_ROWS as u16,
+        );
+        let image = MdImageRef {
+            id: info.id,
+            cols,
+            rows,
+        };
+        let style = CellStyle {
+            fg: Some(crate::ui::image::placeholder_color(info.id)),
+            ..CellStyle::default()
+        };
+        let mut pfx = first;
+        for row in 0..rows as usize {
+            let text: String = (0..cols as usize)
+                .filter_map(|col| crate::ui::image::placeholder_cell(row, col))
+                .collect();
+            let cells = MdSpan {
+                text,
+                style,
+                placeholder: true,
+            };
+            self.push_line(pfx, vec![cells], CellStyle::default());
+            if let Some(last) = self.out.last_mut() {
+                last.image = Some(image);
+            }
+            pfx = rest;
+        }
+        true
     }
 
     fn code_block(&mut self, info: &str, literal: &str, first: &[MdSpan], rest: &[MdSpan]) {
@@ -828,7 +943,7 @@ pub fn row_for_source_line(lines: &[MdLine], line: usize) -> usize {
 /// Cache of rendered rows for one document at one width.
 #[derive(Default)]
 pub struct MarkdownCache {
-    key: Option<(u64, usize)>,
+    key: Option<(u64, usize, u64)>,
     lines: Vec<MdLine>,
 }
 
@@ -838,11 +953,13 @@ impl MarkdownCache {
         src_lines: &[String],
         width: usize,
         theme: &Theme,
+        base_dir: Option<&Path>,
     ) -> &[MdLine] {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         src_lines.hash(&mut h);
-        self.get_or_render_with(h.finish(), width, theme, || src_lines.join("\n"))
+        base_dir.hash(&mut h);
+        self.get_or_render_with(h.finish(), width, theme, base_dir, || src_lines.join("\n"))
     }
 
     /// Like [`MarkdownCache::get_or_render`] for callers that already have a
@@ -853,15 +970,97 @@ impl MarkdownCache {
         content_key: u64,
         width: usize,
         theme: &Theme,
+        base_dir: Option<&Path>,
         src: impl FnOnce() -> String,
     ) -> &[MdLine] {
-        let key = (content_key, width);
+        let images_on = crate::ui::image::supports_kitty_graphics();
+        // Re-lay out when a pending image finishes loading.
+        let generation = if images_on {
+            crate::ui::image::virtual_images_generation()
+        } else {
+            0
+        };
+        let key = (content_key, width, generation);
         if self.key != Some(key) {
             let langs = LanguageRegistry::new();
-            self.lines = render_markdown(&src(), width, theme, &langs);
+            let lookup = |url: &str| kitty_image_lookup(base_dir, url);
+            let images: Option<ImageLookup> = if images_on { Some(&lookup) } else { None };
+            self.lines = render_markdown_with_images(&src(), width, theme, &langs, images);
             self.key = Some(key);
         }
         &self.lines
+    }
+}
+
+/// Resolve a document image URL against `base_dir` and fetch it from the
+/// placeholder image store (starting a background load on first sight).
+/// Remote and data URLs are left as text.
+fn kitty_image_lookup(base_dir: Option<&Path>, url: &str) -> Option<ImageInfo> {
+    let url = url.trim();
+    if url.is_empty() || url.contains("://") || url.starts_with("data:") {
+        return None;
+    }
+    let url = url
+        .split(['#', '?'])
+        .next()
+        .unwrap_or(url)
+        .replace("%20", " ");
+    let rel = Path::new(&url);
+    let path = if rel.is_absolute() {
+        rel.to_path_buf()
+    } else {
+        base_dir?.join(rel)
+    };
+    if !crate::ui::image::is_image_path(&path) {
+        return None;
+    }
+    let (id, data) = crate::ui::image::virtual_image(&path)?;
+    Some(ImageInfo {
+        id,
+        width: data.width,
+        height: data.height,
+    })
+}
+
+/// Paint one rendered row at (`x`, `y`), clipped to `width` columns, with
+/// the rest of the row filled in the row's fill style.
+pub fn paint_md_line(
+    surface: &mut crate::ui::framework::surface::Surface,
+    x: usize,
+    y: usize,
+    width: usize,
+    line: &MdLine,
+) {
+    let mut col = 0usize;
+    for span in &line.spans {
+        if col >= width {
+            break;
+        }
+        if span.placeholder {
+            let mut cell = String::new();
+            for ch in span.text.chars() {
+                if ch == crate::ui::image::PLACEHOLDER && !cell.is_empty() {
+                    if col >= width {
+                        break;
+                    }
+                    surface.put_grapheme(x + col, y, &cell, &span.style);
+                    col += 1;
+                    cell.clear();
+                }
+                cell.push(ch);
+            }
+            if !cell.is_empty() && col < width {
+                surface.put_grapheme(x + col, y, &cell, &span.style);
+                col += 1;
+            }
+            continue;
+        }
+        let (visible, used) = truncate_to_width(&span.text, width - col);
+        surface.put_str(x + col, y, visible, &span.style);
+        col += used;
+    }
+    if col < width {
+        surface.fill_region(x + col, y, width - col, ' ', &line.fill);
     }
 }
 
@@ -1033,6 +1232,90 @@ mod tests {
             row_for_source_line(&lines, 3),
             row_for_source_line(&lines, 2)
         );
+    }
+
+    #[test]
+    fn standalone_image_becomes_placeholder_rows() {
+        let theme = Theme::dark();
+        let langs = LanguageRegistry::new();
+        let lookup = |url: &str| {
+            (url == "pic.png").then_some(ImageInfo {
+                id: 0x01_0203,
+                width: 40,
+                height: 20,
+            })
+        };
+        let src = "before\n\n![alt](pic.png)\n\nafter ![x](pic.png)\n";
+        let lines = render_markdown_with_images(src, 10, &theme, &langs, Some(&lookup));
+        let image_rows: Vec<&MdLine> = lines.iter().filter(|l| l.image.is_some()).collect();
+        // 40x20 px into 10 cols: 10 cols x 2.5 -> 2 rows (cells ~2:1).
+        assert_eq!(
+            image_rows[0].image,
+            Some(MdImageRef {
+                id: 0x01_0203,
+                cols: 10,
+                rows: 2
+            })
+        );
+        assert_eq!(image_rows.len(), 2);
+        let row1 = &image_rows[1].spans[0];
+        assert!(row1.placeholder);
+        assert_eq!(
+            row1.style.fg,
+            Some(crate::ui::image::placeholder_color(0x01_0203))
+        );
+        assert_eq!(
+            row1.text,
+            (0..10)
+                .filter_map(|c| crate::ui::image::placeholder_cell(1, c))
+                .collect::<String>()
+        );
+        assert_eq!(image_rows[0].src_line, 2);
+        // An image inside running text stays text.
+        let text: Vec<String> = lines.iter().map(MdLine::text).collect();
+        assert!(text.iter().any(|t| t.contains("[image:")), "{text:?}");
+        assert_eq!(image_rows.len(), 2, "inline image added no rows");
+    }
+
+    #[test]
+    fn unresolved_image_falls_back_to_text() {
+        let theme = Theme::dark();
+        let langs = LanguageRegistry::new();
+        let lookup = |_: &str| None;
+        let lines = render_markdown_with_images("![alt](a.png)", 20, &theme, &langs, Some(&lookup));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "[image: alt]");
+    }
+
+    #[test]
+    fn paint_writes_one_placeholder_grapheme_per_cell() {
+        use crate::ui::framework::surface::Surface;
+        let line = MdLine {
+            spans: vec![
+                span("> ", CellStyle::default()),
+                MdSpan {
+                    text: (0..3)
+                        .filter_map(|c| crate::ui::image::placeholder_cell(0, c))
+                        .collect(),
+                    style: CellStyle::default(),
+                    placeholder: true,
+                },
+            ],
+            ..MdLine::default()
+        };
+        let mut surface = Surface::new(8, 1);
+        paint_md_line(&mut surface, 0, 0, 4, &line);
+        assert_eq!(surface.get(1, 0).symbol, " ");
+        assert_eq!(
+            surface.get(2, 0).symbol,
+            crate::ui::image::placeholder_cell(0, 0).unwrap()
+        );
+        assert_eq!(
+            surface.get(3, 0).symbol,
+            crate::ui::image::placeholder_cell(0, 1).unwrap()
+        );
+        // Clipped at the 4-column width.
+        assert_eq!(surface.get(4, 0).symbol, " ");
     }
 
     #[test]

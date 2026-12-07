@@ -132,6 +132,21 @@ impl Surface {
         col - x
     }
 
+    /// Store a whole grapheme cluster (a base character plus combining
+    /// marks, e.g. a kitty image placeholder) in the single cell at (x, y).
+    /// `put_str` drops zero-width characters, so clusters that must reach
+    /// the terminal intact go through here.
+    pub fn put_grapheme(&mut self, x: usize, y: usize, grapheme: &str, style: &CellStyle) {
+        if y >= self.height || x >= self.width {
+            return;
+        }
+        self.fixup_wide_char(x, y);
+        let cell = self.get_mut(x, y);
+        cell.symbol.clear();
+        cell.symbol.push_str(grapheme);
+        cell.style = *style;
+    }
+
     /// Fill a horizontal region starting at (x, y) with character `ch` repeated `w` times.
     pub fn fill_region(&mut self, x: usize, y: usize, w: usize, ch: char, style: &CellStyle) {
         if y >= self.height {

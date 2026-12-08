@@ -144,6 +144,9 @@ struct Styles {
     headings: [HeadingStyle; 6],
     rule: CellStyle,
     code_bg: Color,
+    /// Text color of inline code and of code blocks without a highlighted
+    /// language, so code reads as code even where nothing colors it.
+    code_fg: Option<Color>,
     link: CellStyle,
     marker: CellStyle,
     quote_bar: CellStyle,
@@ -192,6 +195,16 @@ impl Styles {
                 ..CellStyle::default()
             },
             code_bg: ui.current_line_bg(),
+            code_fg: match theme.markdown.code_fg.as_deref().map(str::trim) {
+                Some("none") | Some("") => None,
+                Some(c) => crate::syntax::theme::parse_color(c),
+                // Green like GitHub's code text: the theme's string color,
+                // which is green in every preset.
+                None => theme
+                    .style_for_capture("string")
+                    .and_then(|s| s.fg)
+                    .or(Some(ui.git_added)),
+            },
             link: CellStyle {
                 fg: Some(ui.info),
                 underlined: true,
@@ -263,8 +276,8 @@ impl HeadingStyle {
             Some("none") | Some("") => None,
             Some(c) => parse_color(c),
             None => match level {
-                1 => text.fg.and_then(|c| ui.tint(c, 0.16)),
-                2 => text.fg.and_then(|c| ui.tint(c, 0.09)),
+                1 => text.fg.and_then(|c| ui.tint(c, 0.10)),
+                2 => text.fg.and_then(|c| ui.tint(c, 0.06)),
                 _ => None,
             },
         };
@@ -759,11 +772,20 @@ impl<'t> Renderer<'t> {
         // text they were computed on, so expanding afterwards would shift
         // every span after a tab.
         let literal = literal.replace('\t', "    ");
-        let spans = self
-            .langs
-            .detect_by_name(lang)
+        let def = self.langs.detect_by_name(lang);
+        let spans = def
             .map(|def| highlight_text(&literal, def))
             .unwrap_or_default();
+        // Unhighlighted blocks get the code color; highlighted ones leave
+        // uncaptured text in the default color, like an editor would.
+        let bg = CellStyle {
+            fg: if def.is_none() {
+                self.styles.code_fg
+            } else {
+                None
+            },
+            ..bg
+        };
         let text = literal.strip_suffix('\n').unwrap_or(&literal);
         let avail = self
             .width
@@ -966,6 +988,7 @@ impl<'t> Renderer<'t> {
                 c.literal,
                 CellStyle {
                     bg: Some(self.styles.code_bg),
+                    fg: self.styles.code_fg.or(style.fg),
                     ..style
                 },
             )),
@@ -1909,6 +1932,31 @@ mod tests {
         assert_eq!(lines[0].spans[1].style.bg, None);
         let sub = lines.iter().find(|l| l.text() == "### Sub").unwrap();
         assert_eq!(sub.fill.bg, None, "h3 has no band by default");
+    }
+
+    #[test]
+    fn code_text_is_colored_unless_highlighted() {
+        let mut theme = Theme::gargo_dark();
+        let green = theme.style_for_capture("string").and_then(|s| s.fg);
+        assert!(green.is_some());
+        let langs = LanguageRegistry::new();
+        let src = "use `cargo test` here\n\n```\nplain block\n```\n\n```rust\nlet x = 1;\n```";
+        let lines = render_markdown(src, 40, &theme, &langs);
+        let find = |lines: &[MdLine], t: &str| {
+            lines
+                .iter()
+                .flat_map(|l| &l.spans)
+                .find(|s| s.text.contains(t))
+                .map(|s| s.style)
+                .unwrap()
+        };
+        assert_eq!(find(&lines, "cargo test").fg, green);
+        assert_eq!(find(&lines, "plain block").fg, green);
+        // Highlighted code keeps its token colors; plain text in it stays default.
+        assert_ne!(find(&lines, "let").fg, green);
+        theme.markdown.code_fg = Some("none".into());
+        let lines = render_markdown(src, 40, &theme, &langs);
+        assert_eq!(find(&lines, "cargo test").fg, None);
     }
 
     #[test]

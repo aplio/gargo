@@ -391,6 +391,7 @@ margin_bottom = 0     # blank rows between the heading and its content (default 
 
 [theme.markdown]
 task_style = "brackets"  # [ ] [x] [-] (default) / box ☐☑☒ / check ○✓◐ / emoji ⬜✅🔶
+code_fg = "#7ee787"      # inline code and unhighlighted code blocks (default: the theme's string color, green); "none" for plain text
 ```
 
 Content follows a heading (or its rule) directly; consecutive headings keep the usual blank row between them. Task items accept any single state character (`[-]`, `[/]`, …): open items are dim, `[x]` is `git_added`, other states `warning`. `[WAIT]`-style multi-character tags stay plain text.

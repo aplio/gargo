@@ -375,6 +375,22 @@ Set `[theme] follow_os_appearance = true` to track the OS light/dark setting; th
 
 A preset is one `SyntaxPalette` plus one `UiColors`, listed in `theme::PRESETS`. That table is the single source of truth — config resolution, the palette's theme list and the light/dark split all read it, so a preset cannot exist in one of them and not the others.
 
+Markdown preview headings (explorer and `SPC m`) are styled per level under `[theme.markdown.h1]` … `[theme.markdown.h6]`. Every key is optional and layers onto the built-in look for that level, which follows the UI roles (h1/h2 `accent` with a ━/─ rule, h3 `info`, h4 `warning`, h5 `text`, h6 `dim` italic; `###`-style markers from h3 down):
+
+```toml
+[theme.markdown.h1]
+fg = "#ff9e64"        # text color; bg = "…" tints the whole heading row
+bold = true           # italic / underline also accepted
+marker = "▍ "         # text before the heading; "" for none
+rule = "double"       # heavy ━ / light ─ / double ═ / dashed ╌ / none / any single char
+rule_fg = "#ff9e64"   # rule color (default: heading color for h1, faint otherwise)
+rule_full_width = true
+margin_top = 1        # extra blank rows above / below
+margin_bottom = 0
+```
+
+Links in Markdown previews are emitted as OSC 8 hyperlinks, so Cmd/Ctrl-click opens them in terminals that support it. `http(s)`, `mailto`, `ftp` and `file` targets pass through (non-ASCII percent-encoded); relative paths resolve against the Markdown file's directory into `file://` URLs; `#anchors` and other schemes stay plain text. A cell carries its target as `CellStyle::link`, an interned `LinkId`, and `ui::diff::draw_diff` wraps each run in `ESC ]8;id=gargo-N;URL` so a link wrapped across rows highlights as one; an explicit link wins over URLs detected in the row text.
+
 Roles that express a *relationship* between other roles — panel borders, the sidebar surface, the current-line tint, the muted git gutter bars — are computed from the roles above and have no config key. Overriding `git_added` moves the gutter bar with it. Spelling those out per theme is how presets drift out of step with themselves.
 
 ## Async Architecture

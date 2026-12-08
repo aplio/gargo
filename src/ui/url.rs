@@ -57,6 +57,16 @@ pub fn write_hyperlink_open<W: Write>(writer: &mut W, url: &str) -> io::Result<(
     write!(writer, "\x1b]8;;{url}\x1b\\")
 }
 
+/// Open a hyperlink with an `id` parameter: cells sharing it highlight
+/// together on hover even when the link is split across rows.
+pub fn write_hyperlink_open_with_id<W: Write>(
+    writer: &mut W,
+    url: &str,
+    id: u32,
+) -> io::Result<()> {
+    write!(writer, "\x1b]8;id=gargo-{id};{url}\x1b\\")
+}
+
 pub fn write_hyperlink_close<W: Write>(writer: &mut W) -> io::Result<()> {
     write!(writer, "\x1b]8;;\x1b\\")
 }

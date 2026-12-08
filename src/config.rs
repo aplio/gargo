@@ -204,12 +204,14 @@ impl ThemeMarkdownConfig {
 pub struct MarkdownHeadingConfig {
     /// Text color: `#rrggbb` or an ANSI name.
     pub fg: Option<String>,
-    /// Background color behind the heading text (the whole row).
+    /// Background of the whole heading row. h1/h2 default to a faint tint
+    /// of their text color; `"none"` turns the band off.
     pub bg: Option<String>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
     pub underline: Option<bool>,
-    /// Text drawn before the heading, e.g. `"## "` or `"▍ "`. `""` for none.
+    /// Text drawn before the heading. Defaults to the source's `# ` … `###### `;
+    /// `"▍ "` or `""` (none) also work.
     pub marker: Option<String>,
     /// Rule under the heading: `"heavy"` (━), `"light"` (─), `"double"` (═),
     /// `"dashed"` (╌), `"none"`, or any single character to repeat.

@@ -257,9 +257,17 @@ impl HeadingStyle {
         if let Some(c) = cfg.fg.as_deref().and_then(parse_color) {
             text.fg = Some(c);
         }
-        if let Some(c) = cfg.bg.as_deref().and_then(parse_color) {
-            text.bg = Some(c);
-        }
+        // h1/h2 sit on a faint band of their own color by default; terminals
+        // can't size text, so the band carries the hierarchy instead.
+        text.bg = match cfg.bg.as_deref().map(str::trim) {
+            Some("none") | Some("") => None,
+            Some(c) => parse_color(c),
+            None => match level {
+                1 => text.fg.and_then(|c| ui.tint(c, 0.16)),
+                2 => text.fg.and_then(|c| ui.tint(c, 0.09)),
+                _ => None,
+            },
+        };
         if let Some(b) = cfg.bold {
             text.bold = b;
         }
@@ -269,13 +277,10 @@ impl HeadingStyle {
         if let Some(b) = cfg.underline {
             text.underlined = b;
         }
-        let marker = cfg.marker.clone().unwrap_or_else(|| {
-            if level >= 3 {
-                format!("{} ", "#".repeat(level as usize))
-            } else {
-                String::new()
-            }
-        });
+        let marker = cfg
+            .marker
+            .clone()
+            .unwrap_or_else(|| format!("{} ", "#".repeat(level as usize)));
         let marker_style = CellStyle {
             fg: Some(ui.faint),
             bold: false,
@@ -1414,7 +1419,15 @@ mod tests {
         let rows = render("# Title\n\n## Sub\n\n### Third\n", 40);
         assert_eq!(
             rows,
-            vec!["Title", "━━━━━", "", "Sub", "───", "", "### Third"]
+            vec![
+                "# Title",
+                "━━━━━━━",
+                "",
+                "## Sub",
+                "──────",
+                "",
+                "### Third"
+            ]
         );
     }
 
@@ -1423,8 +1436,14 @@ mod tests {
         let theme = Theme::dark();
         let langs = LanguageRegistry::new();
         let lines = render_markdown("# Hi", 20, &theme, &langs);
-        assert!(lines[0].spans[0].style.bold);
-        assert_eq!(lines[0].spans[0].style.fg, Some(theme.ui.accent));
+        assert_eq!(lines[0].spans[0].text, "# ");
+        assert!(lines[0].spans[1].style.bold);
+        assert_eq!(lines[0].spans[1].style.fg, Some(theme.ui.accent));
+        // h1 sits on a faint band of its color across the whole row.
+        let band = lines[0].spans[1].style.bg;
+        assert!(band.is_some());
+        assert_eq!(lines[0].fill.bg, band);
+        assert_eq!(lines[1].fill.bg, None, "rule row has no band");
     }
 
     #[test]
@@ -1658,11 +1677,11 @@ mod tests {
         let mut cache = MarkdownCache::default();
         let src = vec!["# Hi".to_string()];
         let dark = Theme::dark();
-        let fg_dark = cache.get_or_render(&src, 20, &dark, None)[0].spans[0]
+        let fg_dark = cache.get_or_render(&src, 20, &dark, None)[0].spans[1]
             .style
             .fg;
         let light = Theme::gargo_light();
-        let fg_light = cache.get_or_render(&src, 20, &light, None)[0].spans[0]
+        let fg_light = cache.get_or_render(&src, 20, &light, None)[0].spans[1]
             .style
             .fg;
         assert_eq!(fg_dark, Some(dark.ui.accent));
@@ -1784,8 +1803,8 @@ mod tests {
         assert_eq!(style_of("D").fg, Some(theme.ui.warning));
         assert!(style_of("F").italic);
         let texts: Vec<String> = lines.iter().map(MdLine::text).collect();
-        assert_eq!(texts[1], "━");
-        assert_eq!(texts[4], "─");
+        assert_eq!(texts[1], "━━━");
+        assert_eq!(texts[4], "────");
         assert_eq!(texts[6], "### C");
     }
 
@@ -1865,8 +1884,31 @@ mod tests {
         let rows = render("## A\ntext\n\n## B\n\n## C\n- item", 20);
         assert_eq!(
             rows,
-            vec!["A", "─", "text", "", "B", "─", "", "C", "─", "• item"]
+            vec![
+                "## A",
+                "────",
+                "text",
+                "",
+                "## B",
+                "────",
+                "",
+                "## C",
+                "────",
+                "• item"
+            ]
         );
+    }
+
+    #[test]
+    fn heading_band_can_be_turned_off() {
+        let mut theme = Theme::gargo_dark();
+        theme.markdown.h1.bg = Some("none".into());
+        let langs = LanguageRegistry::new();
+        let lines = render_markdown("# Hi\n\n### Sub", 20, &theme, &langs);
+        assert_eq!(lines[0].fill.bg, None);
+        assert_eq!(lines[0].spans[1].style.bg, None);
+        let sub = lines.iter().find(|l| l.text() == "### Sub").unwrap();
+        assert_eq!(sub.fill.bg, None, "h3 has no band by default");
     }
 
     #[test]

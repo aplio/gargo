@@ -94,7 +94,7 @@ fn markdown_preview_split_renders_live_and_toggles_off() {
     assert!(right.contains("Live Title"), "heading:\n{right}");
     assert!(right.contains("━━━━━━━━━━"), "heading rule:\n{right}");
     assert!(right.contains("• alpha"), "bullet:\n{right}");
-    assert!(!right.contains("# Live"), "raw heading leaked:\n{right}");
+    assert!(!right.contains("- alpha"), "raw list leaked:\n{right}");
 
     // Editing the buffer re-renders the preview on the next frame.
     let doc = editor.active_buffer_mut();

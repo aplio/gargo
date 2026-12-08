@@ -98,10 +98,6 @@ fn explorer_renders_markdown_preview_and_m_shows_raw() {
     ] {
         assert!(text.contains(expected), "missing {expected:?}:\n{text}");
     }
-    assert!(
-        !text.contains("# Guide Title"),
-        "raw heading shown:\n{text}"
-    );
     assert!(!text.contains("**bold**"), "raw emphasis shown:\n{text}");
 
     // `m` flips the preview to the raw source.

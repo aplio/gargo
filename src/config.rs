@@ -183,6 +183,10 @@ pub struct ThemeMarkdownConfig {
     /// Task-list checkboxes: `"brackets"` (default: `[ ]` `[x]` `[-]`),
     /// `"box"` (☐ ☑ ☒), `"check"` (○ ✓ ◐) or `"emoji"` (⬜ ✅ 🔶).
     pub task_style: Option<String>,
+    /// Text color of inline code and of code blocks without a recognized
+    /// language. Defaults to the theme's string color (green); `"none"`
+    /// keeps the normal text color.
+    pub code_fg: Option<String>,
 }
 
 impl ThemeMarkdownConfig {

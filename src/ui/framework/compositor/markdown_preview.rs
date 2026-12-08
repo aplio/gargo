@@ -61,7 +61,7 @@ impl Compositor {
         self.split_focused_window(WindowSplitAxis::Vertical, buffer_id, cols, rows)?;
         let preview = self.window_manager.focused_window_id();
         self.markdown_previews
-            .insert(preview, MarkdownCache::default());
+            .insert(preview, PreviewPane::default());
         self.window_manager.focus_window_id(origin)?;
         Ok(true)
     }
@@ -138,9 +138,10 @@ impl Compositor {
         let text_x = x + 1;
         let text_w = width.saturating_sub(2).max(1);
 
-        let Some(cache) = self.markdown_previews.get_mut(&window_id) else {
+        let Some(pane) = self.markdown_previews.get_mut(&window_id) else {
             return;
         };
+        let PreviewPane { cache, view } = pane;
         // The path matters too: saving an untitled buffer changes where
         // relative image links resolve.
         let content_key = {
@@ -160,10 +161,15 @@ impl Compositor {
         let scroll = preview_scroll(
             lines,
             buffer.rope.len_lines(),
+            *view,
             buffer.scroll_offset,
             buffer.cursor_line(),
             body_h,
         );
+        *view = Some(PreviewView {
+            scroll,
+            top_line: buffer.scroll_offset,
+        });
 
         for row in 0..body_h {
             let screen_row = body_y + row;
@@ -225,23 +231,112 @@ impl Compositor {
 /// Rows of context kept between the cursor's block and the preview's edges.
 const PREVIEW_SCROLL_MARGIN: usize = 2;
 
-/// First rendered row to show. The preview follows the source pane's top
-/// line (`top_line`), so moving the cursor inside the source viewport
-/// leaves the preview still; it only nudges further when the cursor's
-/// position would leave the preview (rendered text can be taller than its
-/// source, e.g. tables and images).
+/// A live preview window's state.
+#[derive(Default)]
+pub(crate) struct PreviewPane {
+    cache: MarkdownCache,
+    /// Where the last frame was scrolled, so the next one moves from there.
+    view: Option<PreviewView>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PreviewView {
+    /// First rendered row shown.
+    scroll: usize,
+    /// The source pane's top line at the time.
+    top_line: usize,
+}
+
+/// First rendered row to show. The preview moves with the source pane's
+/// viewport: when the source's top line changes, by the matching number of
+/// rendered rows; when it doesn't (the cursor moved inside the view), not
+/// at all. On top of that it nudges as little as needed to keep the
+/// cursor's spot [`PREVIEW_SCROLL_MARGIN`] rows inside the preview, since
+/// rendered text can be taller than its source. Remembering the previous
+/// scroll (`prev`) is what keeps those nudges from springing back when the
+/// cursor turns around.
 fn preview_scroll(
     lines: &[crate::ui::markdown::MdLine],
     total_lines: usize,
+    prev: Option<PreviewView>,
     top_line: usize,
     cursor_line: usize,
     body_h: usize,
 ) -> usize {
     let max_scroll = lines.len().saturating_sub(body_h);
-    let base = row_for_source_pos(lines, top_line, total_lines);
-    let cursor = row_for_source_pos(lines, cursor_line, total_lines);
+    let row = |line| row_for_source_pos(lines, line, total_lines);
+    let base = match prev {
+        Some(p) if p.top_line == top_line => p.scroll,
+        Some(p) => (p.scroll + row(top_line)).saturating_sub(row(p.top_line)),
+        None => row(top_line),
+    };
+    let cursor = row(cursor_line);
     let margin = PREVIEW_SCROLL_MARGIN.min(body_h.saturating_sub(1) / 2);
     let lowest = (cursor + margin + 1).saturating_sub(body_h);
     let highest = cursor.saturating_sub(margin);
     base.clamp(lowest, highest.max(lowest)).min(max_scroll)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::language::LanguageRegistry;
+    use crate::syntax::theme::Theme;
+    use crate::ui::markdown::render_markdown;
+
+    /// Scroll positions while the cursor walks `path` with a source pane of
+    /// `src_h` lines that scrolls like the editor (no scrolloff).
+    fn walk(src: &str, src_h: usize, body_h: usize, path: &[usize]) -> Vec<usize> {
+        let theme = Theme::dark();
+        let lines = render_markdown(src, 40, &theme, &LanguageRegistry::new());
+        let total = src.lines().count();
+        let (mut top, mut view) = (0usize, None);
+        let mut out = Vec::new();
+        for &cursor in path {
+            if cursor < top {
+                top = cursor;
+            } else if cursor >= top + src_h {
+                top = cursor + 1 - src_h;
+            }
+            let scroll = preview_scroll(&lines, total, view, top, cursor, body_h);
+            view = Some(PreviewView {
+                scroll,
+                top_line: top,
+            });
+            out.push(scroll);
+        }
+        out
+    }
+
+    fn doc() -> String {
+        (0..30)
+            .map(|k| format!("## H{k}\n\n## G{k}\n- a\n- b\n"))
+            .collect()
+    }
+
+    #[test]
+    fn scroll_only_moves_with_the_cursor_direction() {
+        let src = doc();
+        let down: Vec<usize> = (0..60).collect();
+        let up: Vec<usize> = (0..60).rev().collect();
+        let path: Vec<usize> = down.iter().chain(&up).copied().collect();
+        let scrolls = walk(&src, 15, 15, &path);
+        let (d, u) = scrolls.split_at(60);
+        assert!(d.windows(2).all(|w| w[0] <= w[1]), "down: {d:?}");
+        assert!(u.windows(2).all(|w| w[0] >= w[1]), "up: {u:?}");
+        assert_eq!(*u.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn turning_around_does_not_spring_back() {
+        let src = doc();
+        // Walk down until the preview had to nudge, then step back up a
+        // few lines inside the source view: the preview must hold still.
+        let mut path: Vec<usize> = (0..14).collect();
+        path.extend([13, 12, 11, 10]);
+        let scrolls = walk(&src, 15, 15, &path);
+        let at_turn = scrolls[13];
+        assert!(at_turn > 0, "expected a nudge: {scrolls:?}");
+        assert!(scrolls[14..].iter().all(|&s| s == at_turn), "{scrolls:?}");
+    }
 }

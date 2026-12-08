@@ -104,7 +104,7 @@ pub struct Compositor {
     displayed_image: Option<DisplayedImage>,
     /// Windows showing their buffer as rendered Markdown, with each
     /// window's layout cache.
-    markdown_previews: std::collections::HashMap<WindowId, crate::ui::markdown::MarkdownCache>,
+    markdown_previews: std::collections::HashMap<WindowId, markdown_preview::PreviewPane>,
     /// Kitty placeholder images painted this frame, waiting to be sent.
     pending_virtual_images: Vec<crate::ui::markdown::MdImageRef>,
     /// Placeholder images the terminal holds, with when each was last painted.

@@ -2913,9 +2913,9 @@ mod tests {
         assert_eq!(surface_row_text(&surface, 1, width).trim_end(), " Title");
         assert!(surface.get(1, 1).style.bold, "heading is bold");
         assert_eq!(surface_row_text(&surface, 2, width).trim_end(), " ━━━━━");
-        assert_eq!(surface_row_text(&surface, 4, width).trim_end(), " • one");
-        assert!(surface.get(3, 4).style.bold, "strong text is bold");
-        assert_eq!(surface_row_text(&surface, 5, width).trim_end(), " • two");
+        assert_eq!(surface_row_text(&surface, 3, width).trim_end(), " • one");
+        assert!(surface.get(3, 3).style.bold, "strong text is bold");
+        assert_eq!(surface_row_text(&surface, 4, width).trim_end(), " • two");
 
         let key = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
         explorer.handle_key(key, &KeyState::Normal);

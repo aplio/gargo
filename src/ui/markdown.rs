@@ -1255,15 +1255,24 @@ fn shrink_widths(widths: &mut [usize], budget: usize) {
     }
 }
 
-/// Index of the rendered row that shows source line `line` (0-based): the
-/// first row of the nearest block starting at or before it. Rows are in
-/// source order.
-pub fn row_for_source_line(lines: &[MdLine], line: usize) -> usize {
+/// Rendered row for source line `line`, interpolated inside its block: a
+/// line halfway through a 10-line paragraph maps halfway through the
+/// paragraph's rows. `total_lines` is the source's line count, used to size
+/// the last block. Monotonic in `line`, so a preview scrolled by it moves
+/// steadily instead of jumping at block boundaries.
+pub fn row_for_source_pos(lines: &[MdLine], line: usize, total_lines: usize) -> usize {
     let end = lines.partition_point(|l| l.src_line <= line);
-    let Some(prev) = end.checked_sub(1).map(|i| lines[i].src_line) else {
+    let Some(start_src) = end.checked_sub(1).map(|i| lines[i].src_line) else {
         return 0;
     };
-    lines.partition_point(|l| l.src_line < prev)
+    let r0 = lines.partition_point(|l| l.src_line < start_src);
+    let next_src = lines
+        .get(end)
+        .map(|l| l.src_line)
+        .unwrap_or(total_lines.max(start_src + 1));
+    let span_src = next_src.saturating_sub(start_src).max(1);
+    let span_rows = end - r0;
+    r0 + (line - start_src).min(span_src) * span_rows / span_src
 }
 
 /// Cache of rendered rows for one document at one width.
@@ -1600,12 +1609,27 @@ mod tests {
         assert_eq!(at(" b"), 6);
         assert_eq!(at("│ y"), 11);
         let b_row = lines.iter().position(|l| l.text() == " b").unwrap();
-        assert_eq!(row_for_source_line(&lines, 6), b_row);
-        // A line inside a block maps to that block's last row before it.
-        assert_eq!(
-            row_for_source_line(&lines, 3),
-            row_for_source_line(&lines, 2)
-        );
+        let total = src.lines().count();
+        assert_eq!(row_for_source_pos(&lines, 6, total), b_row);
+        // Monotonic: later source lines never map to earlier rows.
+        let rows: Vec<usize> = (0..total)
+            .map(|l| row_for_source_pos(&lines, l, total))
+            .collect();
+        assert!(rows.windows(2).all(|w| w[0] <= w[1]), "{rows:?}");
+    }
+
+    #[test]
+    fn source_positions_interpolate_inside_blocks() {
+        let theme = Theme::dark();
+        let langs = LanguageRegistry::new();
+        // One 4-line paragraph wrapping to 8 rows at width 10.
+        let src = "aaaa bbbb\ncccc dddd\neeee ffff\ngggg hhhh";
+        let lines = render_markdown(src, 10, &theme, &langs);
+        assert_eq!(lines.len(), 4);
+        let lines = render_markdown(src, 5, &theme, &langs);
+        assert_eq!(lines.len(), 8);
+        let at = |l| row_for_source_pos(&lines, l, 4);
+        assert_eq!((at(0), at(1), at(2), at(3)), (0, 2, 4, 6));
     }
 
     #[test]

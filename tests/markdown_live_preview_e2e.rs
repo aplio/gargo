@@ -195,12 +195,18 @@ fn toggle_action_via_app_reports_state_and_rejects_non_markdown() {
 }
 
 #[test]
-fn markdown_preview_sync_counts_soft_wrapped_rows() {
-    let mut content = String::from("# Wrapped\n\n");
-    for k in 0..12 {
-        content.push_str(&format!("P{k} {}\n\n", "word ".repeat(30)));
+fn markdown_preview_stays_still_while_cursor_moves_in_view() {
+    // Mixed blocks whose rendered height differs from their source height
+    // (headings gain rules, lists lose blank lines), which used to make the
+    // preview shift on every cursor move.
+    let mut content = String::new();
+    for k in 0..15 {
+        content.push_str(&format!(
+            "## Section {k}\n- item a{k}\n- item b{k}\n\nPara {k} {}\n\n",
+            "word ".repeat(12)
+        ));
     }
-    let (dir, file) = setup("wrap", &content);
+    let (dir, file) = setup("still", &content);
     let mut editor = Editor::new();
     editor.open_file(file.to_str().unwrap());
     let buffer_id = editor.active_buffer().id;
@@ -210,43 +216,32 @@ fn markdown_preview_sync_counts_soft_wrapped_rows() {
         .toggle_markdown_preview(buffer_id, COLS, ROWS)
         .unwrap();
 
-    // Cursor on paragraph P3: with soft wrap each paragraph above takes
-    // several screen rows, so its logical line number is far from its row.
-    let doc = editor.active_buffer_mut();
-    let line = 2 + 3 * 2;
-    doc.cursors = vec![doc.rope.line_to_char(line)];
-    doc.scroll_offset = 0;
-
-    let config = Config {
-        wrap: true,
-        ..Config::default()
+    // Frames are diffs, so replay them onto one screen like a terminal.
+    let mut screen = vec![vec![' '; COLS]; ROWS];
+    let mut frame = |line: usize, top: usize| {
+        let doc = editor.active_buffer_mut();
+        doc.cursors = vec![doc.rope.line_to_char(line)];
+        doc.scroll_offset = top;
+        let config = Config::default();
+        let theme = Theme::dark();
+        let key_state = KeyState::Normal;
+        let ctx = RenderContext::new(
+            COLS, ROWS, &editor, &theme, &key_state, &config, &dir, false, false,
+        );
+        let mut out = Vec::new();
+        compositor.render(&ctx, &mut out).unwrap();
+        let rows = support::render_snapshot::apply_ansi_to_screen(&mut screen, &out, COLS, ROWS);
+        // Leave out the status bar, which shows the cursor position.
+        right_half(&rows[..ROWS - 2])
     };
-    let theme = Theme::dark();
-    let key_state = KeyState::Normal;
-    let ctx = RenderContext::new(
-        COLS, ROWS, &editor, &theme, &key_state, &config, &dir, false, false,
-    );
-    let mut out = Vec::new();
-    compositor.render(&ctx, &mut out).unwrap();
-    let rows = support::render_snapshot::ansi_bytes_to_rows(&out, COLS, ROWS);
-
-    let row_of = |half: &dyn Fn(&str) -> String| {
-        rows.iter()
-            .position(|r| half(r).contains("P3 word"))
-            .unwrap_or_else(|| panic!("P3 not visible:\n{}", rows.join("\n")))
-    };
-    let left = row_of(&|r: &str| r.chars().take(COLS / 2).collect());
-    let right = row_of(&|r: &str| r.chars().skip(COLS / 2).collect());
-    assert!(
-        left > line,
-        "source should wrap ({left} rows vs line {line})"
-    );
-    assert_eq!(
-        left,
-        right,
-        "preview block not level with cursor:\n{}",
-        rows.join("\n")
-    );
+    let first = frame(0, 0);
+    for line in 1..8 {
+        assert_eq!(frame(line, 0), first, "preview moved at cursor line {line}");
+    }
+    // Scrolling the source scrolls the preview.
+    let scrolled = frame(20, 12);
+    assert_ne!(scrolled, first, "preview ignored the source scroll");
+    assert!(scrolled.contains("Section 3"), "{scrolled}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

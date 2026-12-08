@@ -1,11 +1,11 @@
 //! Live Markdown preview panes: an editor window that shows its buffer as
 //! rendered Markdown instead of source. The preview shares the buffer (and
-//! so its cursor) with the source pane, re-renders on every edit, and keeps
-//! the cursor's block level with the cursor row in the editor.
+//! so its cursor) with the source pane, re-renders on every edit, and
+//! scrolls with the source pane's viewport.
 
 use super::*;
 use crate::core::document::Document;
-use crate::ui::markdown::{MarkdownCache, is_markdown_path, paint_md_line, row_for_source_line};
+use crate::ui::markdown::{MarkdownCache, is_markdown_path, paint_md_line, row_for_source_pos};
 use crate::ui::text::truncate_to_width;
 
 /// How long a placeholder image may go unpainted before the terminal's copy
@@ -95,15 +95,13 @@ impl Compositor {
     }
 
     /// Paint `buffer` as rendered Markdown into `rect`: a title row, then the
-    /// body scrolled so the cursor's block sits on the same screen row as
-    /// the cursor in the source pane (`source_rect`, when one is visible).
+    /// body scrolled by [`preview_scroll`].
     pub(super) fn render_markdown_preview_pane(
         &mut self,
         ctx: &RenderContext,
         window_id: WindowId,
         buffer: &Document,
         rect: PaneRect,
-        source_rect: Option<PaneRect>,
     ) {
         let PaneRect {
             x,
@@ -159,21 +157,13 @@ impl Compositor {
             buffer.rope.to_string()
         });
 
-        // Keep the cursor's block at the cursor's row in the source pane,
-        // measured in screen rows (soft-wrapped lines take several).
-        let cursor_line = buffer.cursor_line();
-        let cursor_screen_row = source_rect
-            .and_then(|src| {
-                self.text_view
-                    .cursor_for_buffer(ctx, buffer, src, false)
-                    .map(|(_, row, _)| usize::from(row).saturating_sub(src.y))
-            })
-            .unwrap_or_else(|| cursor_line.saturating_sub(buffer.scroll_offset));
-        let anchor = row_for_source_line(lines, cursor_line);
-        let max_scroll = lines.len().saturating_sub(body_h);
-        let scroll = anchor
-            .saturating_sub(cursor_screen_row.min(body_h.saturating_sub(1)))
-            .min(max_scroll);
+        let scroll = preview_scroll(
+            lines,
+            buffer.rope.len_lines(),
+            buffer.scroll_offset,
+            buffer.cursor_line(),
+            body_h,
+        );
 
         for row in 0..body_h {
             let screen_row = body_y + row;
@@ -230,4 +220,28 @@ impl Compositor {
         }
         stdout.flush()
     }
+}
+
+/// Rows of context kept between the cursor's block and the preview's edges.
+const PREVIEW_SCROLL_MARGIN: usize = 2;
+
+/// First rendered row to show. The preview follows the source pane's top
+/// line (`top_line`), so moving the cursor inside the source viewport
+/// leaves the preview still; it only nudges further when the cursor's
+/// position would leave the preview (rendered text can be taller than its
+/// source, e.g. tables and images).
+fn preview_scroll(
+    lines: &[crate::ui::markdown::MdLine],
+    total_lines: usize,
+    top_line: usize,
+    cursor_line: usize,
+    body_h: usize,
+) -> usize {
+    let max_scroll = lines.len().saturating_sub(body_h);
+    let base = row_for_source_pos(lines, top_line, total_lines);
+    let cursor = row_for_source_pos(lines, cursor_line, total_lines);
+    let margin = PREVIEW_SCROLL_MARGIN.min(body_h.saturating_sub(1) / 2);
+    let lowest = (cursor + margin + 1).saturating_sub(body_h);
+    let highest = cursor.saturating_sub(margin);
+    base.clamp(lowest, highest.max(lowest)).min(max_scroll)
 }

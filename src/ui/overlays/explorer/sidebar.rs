@@ -2910,9 +2910,9 @@ mod tests {
         explorer.render_preview(&mut surface, 0, 0, width, 8, &theme, false);
         assert!(surface_row_text(&surface, 0, width).starts_with("PREVIEW[md]"));
         // One column of left padding, then the rendered rows.
-        assert_eq!(surface_row_text(&surface, 1, width).trim_end(), " Title");
-        assert!(surface.get(1, 1).style.bold, "heading is bold");
-        assert_eq!(surface_row_text(&surface, 2, width).trim_end(), " ━━━━━");
+        assert_eq!(surface_row_text(&surface, 1, width).trim_end(), " # Title");
+        assert!(surface.get(3, 1).style.bold, "heading is bold");
+        assert_eq!(surface_row_text(&surface, 2, width).trim_end(), " ━━━━━━━");
         assert_eq!(surface_row_text(&surface, 3, width).trim_end(), " • one");
         assert!(surface.get(3, 3).style.bold, "strong text is bold");
         assert_eq!(surface_row_text(&surface, 4, width).trim_end(), " • two");

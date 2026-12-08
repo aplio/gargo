@@ -375,13 +375,14 @@ Set `[theme] follow_os_appearance = true` to track the OS light/dark setting; th
 
 A preset is one `SyntaxPalette` plus one `UiColors`, listed in `theme::PRESETS`. That table is the single source of truth — config resolution, the palette's theme list and the light/dark split all read it, so a preset cannot exist in one of them and not the others.
 
-Markdown preview headings (explorer and `SPC m`) are styled per level under `[theme.markdown.h1]` … `[theme.markdown.h6]`. Every key is optional and layers onto the built-in look for that level, which follows the UI roles (h1/h2 `accent` with a ━/─ rule, h3 `info`, h4 `warning`, h5 `text`, h6 `dim` italic; `###`-style markers from h3 down):
+Markdown preview headings (explorer and `SPC m`) are styled per level under `[theme.markdown.h1]` … `[theme.markdown.h6]`. Every key is optional and layers onto the built-in look for that level, which follows the UI roles (h1/h2 `accent` with a ━/─ rule on a faint band of their own color, h3 `info`, h4 `warning`, h5 `text`, h6 `dim` italic; every level keeps its `#`…`######` marker). Terminals can't size text per cell (Rex ignores OSC 66 and DEC double-height lines), so the band and the rule carry the hierarchy:
 
 ```toml
 [theme.markdown.h1]
-fg = "#ff9e64"        # text color; bg = "…" tints the whole heading row
+fg = "#ff9e64"        # text color
+bg = "#2a2f45"        # band behind the whole heading row; "none" turns it off
 bold = true           # italic / underline also accepted
-marker = "▍ "         # text before the heading; "" for none
+marker = "▍ "         # text before the heading (default "# " … "###### "); "" for none
 rule = "double"       # heavy ━ / light ─ / double ═ / dashed ╌ / none / any single char
 rule_fg = "#ff9e64"   # rule color (default: heading color for h1, faint otherwise)
 rule_full_width = true

@@ -293,6 +293,14 @@ impl UiColors {
         blend(self.bg, self.text, 0.08)
     }
 
+    /// A faint wash of `color` over the editor background, for bands such
+    /// as Markdown heading rows. `None` when `color` is an ANSI name, since
+    /// there is nothing to mix and the band would be the text color itself.
+    pub fn tint(&self, color: Color, t: f32) -> Option<Color> {
+        channels(color)?;
+        Some(blend(self.bg, color, t))
+    }
+
     /// Change bars in the gutter. Muted against the editor background so a
     /// file with many changes doesn't turn into a christmas tree, while
     /// keeping the hue of the status it stands for.

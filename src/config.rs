@@ -180,6 +180,9 @@ pub struct ThemeMarkdownConfig {
     pub h4: MarkdownHeadingConfig,
     pub h5: MarkdownHeadingConfig,
     pub h6: MarkdownHeadingConfig,
+    /// Task-list checkboxes: `"brackets"` (default: `[ ]` `[x]` `[-]`),
+    /// `"box"` (☐ ☑ ☒), `"check"` (○ ✓ ◐) or `"emoji"` (⬜ ✅ 🔶).
+    pub task_style: Option<String>,
 }
 
 impl ThemeMarkdownConfig {
@@ -215,7 +218,9 @@ pub struct MarkdownHeadingConfig {
     pub rule_fg: Option<String>,
     /// Extend the rule to the full preview width instead of the text width.
     pub rule_full_width: Option<bool>,
-    /// Extra blank rows above / below the heading.
+    /// Extra blank rows above the heading (on top of the usual gap between
+    /// blocks), and blank rows below it before the next block (default 0:
+    /// the content follows the heading or its rule directly).
     pub margin_top: Option<usize>,
     pub margin_bottom: Option<usize>,
 }

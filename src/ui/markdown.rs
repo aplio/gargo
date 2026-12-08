@@ -88,6 +88,8 @@ fn comrak_options() -> Options {
     options.extension.table = true;
     options.extension.autolink = true;
     options.extension.tasklist = true;
+    // `[-]`, `[/]`, … are task states too (in progress, cancelled).
+    options.parse.relaxed_tasklist_matching = true;
     options.extension.front_matter_delimiter = Some("---".to_string());
     options
 }
@@ -145,6 +147,34 @@ struct Styles {
     link: CellStyle,
     marker: CellStyle,
     quote_bar: CellStyle,
+    task_style: TaskStyle,
+    task_open: CellStyle,
+    task_done: CellStyle,
+    task_other: CellStyle,
+}
+
+/// How task-list checkboxes are drawn (`[theme.markdown] task_style`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskStyle {
+    /// `[ ]` / `[x]` / `[-]`: the source text, colored by state.
+    Brackets,
+    /// ☐ / ☑ / ☒
+    Box,
+    /// ○ / ✓ / ◐
+    Check,
+    /// ⬜ / ✅ / 🔶 (two columns wide)
+    Emoji,
+}
+
+impl TaskStyle {
+    fn parse(name: Option<&str>) -> Self {
+        match name.map(str::to_ascii_lowercase).as_deref() {
+            Some("box") => Self::Box,
+            Some("check") => Self::Check,
+            Some("emoji") => Self::Emoji,
+            _ => Self::Brackets,
+        }
+    }
 }
 
 impl Styles {
@@ -173,6 +203,19 @@ impl Styles {
             },
             quote_bar: CellStyle {
                 fg: Some(ui.faint),
+                ..CellStyle::default()
+            },
+            task_style: TaskStyle::parse(theme.markdown.task_style.as_deref()),
+            task_open: CellStyle {
+                fg: Some(ui.dim),
+                ..CellStyle::default()
+            },
+            task_done: CellStyle {
+                fg: Some(ui.git_added),
+                ..CellStyle::default()
+            },
+            task_other: CellStyle {
+                fg: Some(ui.warning),
                 ..CellStyle::default()
             },
         }
@@ -396,10 +439,15 @@ impl<'t> Renderer<'t> {
         list_depth: usize,
     ) {
         let mut emitted_any = false;
+        // A heading sets its own spacing below (`margin_bottom`), so the
+        // usual blank row between blocks is skipped after one, unless the
+        // next block is another heading.
+        let mut after_heading = false;
         for child in node.children() {
             let start = self.out.len();
             let pfx = if emitted_any { rest } else { first };
-            if emitted_any && !tight {
+            let is_heading = matches!(child.data.borrow().value, NodeValue::Heading(_));
+            if emitted_any && !tight && (!after_heading || is_heading) {
                 self.blank(rest);
             }
             let before_blank = self.out.len();
@@ -409,6 +457,7 @@ impl<'t> Renderer<'t> {
                 self.out.truncate(start);
             } else {
                 emitted_any = true;
+                after_heading = is_heading;
             }
         }
     }
@@ -576,14 +625,19 @@ impl<'t> Renderer<'t> {
                 self.blank(rest);
             }
             let task = match &item.data.borrow().value {
-                NodeValue::TaskItem(c) => Some(c.is_some()),
+                NodeValue::TaskItem(c) => Some(*c),
                 _ => None,
             };
-            let marker_text = match (kind, task) {
-                (_, Some(true)) => "☑ ".to_string(),
-                (_, Some(false)) => "☐ ".to_string(),
-                (ListType::Bullet, None) => format!("{} ", bullets[depth % bullets.len()]),
-                (ListType::Ordered, None) => format!("{:>w$}. ", start + i, w = num_w),
+            let (marker_text, marker_style) = match (kind, task) {
+                (_, Some(state)) => self.task_marker(state),
+                (ListType::Bullet, None) => (
+                    format!("{} ", bullets[depth % bullets.len()]),
+                    self.styles.marker,
+                ),
+                (ListType::Ordered, None) => (
+                    format!("{:>w$}. ", start + i, w = num_w),
+                    self.styles.marker,
+                ),
             };
             let indent = " ".repeat(display_width(&marker_text));
             let mut f = if i == 0 {
@@ -591,7 +645,7 @@ impl<'t> Renderer<'t> {
             } else {
                 rest.to_vec()
             };
-            f.push(span(marker_text, self.styles.marker));
+            f.push(span(marker_text, marker_style));
             let mut r = rest.to_vec();
             r.push(span(indent, self.styles.base));
             let before = self.out.len();
@@ -601,6 +655,44 @@ impl<'t> Renderer<'t> {
                 self.push_line(&f, Vec::new(), CellStyle::default());
             }
         }
+    }
+
+    /// Marker for a task item in state `state` (`None` = open, `Some('x')`
+    /// = done, any other char = a custom state such as `-`).
+    fn task_marker(&self, state: Option<char>) -> (String, CellStyle) {
+        let (open, done, other) = (
+            self.styles.task_open,
+            self.styles.task_done,
+            self.styles.task_other,
+        );
+        let done_state = matches!(state, Some('x' | 'X'));
+        let text = match self.styles.task_style {
+            TaskStyle::Brackets => match state {
+                None => "[ ] ".to_string(),
+                Some(c) => format!("[{}] ", if done_state { 'x' } else { c }),
+            },
+            TaskStyle::Box => match state {
+                None => "☐ ".into(),
+                Some(_) if done_state => "☑ ".into(),
+                Some(_) => "☒ ".into(),
+            },
+            TaskStyle::Check => match state {
+                None => "○ ".into(),
+                Some(_) if done_state => "✓ ".into(),
+                Some(_) => "◐ ".into(),
+            },
+            TaskStyle::Emoji => match state {
+                None => "⬜ ".into(),
+                Some(_) if done_state => "✅ ".into(),
+                Some(_) => "🔶 ".into(),
+            },
+        };
+        let style = match state {
+            None => open,
+            Some(_) if done_state => done,
+            Some(_) => other,
+        };
+        (text, style)
     }
 
     /// Lay out a standalone image as placeholder rows. Returns false when
@@ -1383,8 +1475,8 @@ mod tests {
                 "1. a",
                 "2. b",
                 "",
-                "☐ todo",
-                "☑ done",
+                "[ ] todo",
+                "[x] done",
             ]
         );
     }
@@ -1727,7 +1819,6 @@ mod tests {
                 "",
                 "### Sub",
                 "=======",
-                "",
                 "body"
             ]
         );
@@ -1741,6 +1832,40 @@ mod tests {
                 g: 0,
                 b: 0x80
             })
+        );
+    }
+
+    #[test]
+    fn task_states_and_styles() {
+        let src = "- [ ] open\n- [x] done\n- [-] doing\n- [WAIT] text";
+        let langs = LanguageRegistry::new();
+        let mut theme = Theme::gargo_dark();
+        let texts = |theme: &Theme| -> Vec<String> {
+            render_markdown(src, 30, theme, &langs)
+                .iter()
+                .map(MdLine::text)
+                .collect()
+        };
+        assert_eq!(
+            texts(&theme),
+            vec!["[ ] open", "[x] done", "[-] doing", "• [WAIT] text"]
+        );
+        let lines = render_markdown(src, 30, &theme, &langs);
+        assert_eq!(lines[1].spans[0].style.fg, Some(theme.ui.git_added));
+        assert_eq!(lines[2].spans[0].style.fg, Some(theme.ui.warning));
+        theme.markdown.task_style = Some("check".into());
+        assert_eq!(
+            texts(&theme),
+            vec!["○ open", "✓ done", "◐ doing", "• [WAIT] text"]
+        );
+    }
+
+    #[test]
+    fn content_follows_heading_without_gap() {
+        let rows = render("## A\ntext\n\n## B\n\n## C\n- item", 20);
+        assert_eq!(
+            rows,
+            vec!["A", "─", "text", "", "B", "─", "", "C", "─", "• item"]
         );
     }
 

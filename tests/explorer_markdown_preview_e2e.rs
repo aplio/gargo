@@ -89,7 +89,7 @@ fn explorer_renders_markdown_preview_and_m_shows_raw() {
         "━━━━━━━━━━━",
         "Some bold text.",
         "• first item",
-        "☑ done task",
+        "[x] done task",
         "▎ quoted line",
         "┌──────┬─────┐",
         "│ Name │ Qty │",

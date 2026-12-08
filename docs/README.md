@@ -385,9 +385,14 @@ marker = "▍ "         # text before the heading; "" for none
 rule = "double"       # heavy ━ / light ─ / double ═ / dashed ╌ / none / any single char
 rule_fg = "#ff9e64"   # rule color (default: heading color for h1, faint otherwise)
 rule_full_width = true
-margin_top = 1        # extra blank rows above / below
-margin_bottom = 0
+margin_top = 1        # extra blank rows above the heading
+margin_bottom = 0     # blank rows between the heading and its content (default 0)
+
+[theme.markdown]
+task_style = "brackets"  # [ ] [x] [-] (default) / box ☐☑☒ / check ○✓◐ / emoji ⬜✅🔶
 ```
+
+Content follows a heading (or its rule) directly; consecutive headings keep the usual blank row between them. Task items accept any single state character (`[-]`, `[/]`, …): open items are dim, `[x]` is `git_added`, other states `warning`. `[WAIT]`-style multi-character tags stay plain text.
 
 Links in Markdown previews are emitted as OSC 8 hyperlinks, so Cmd/Ctrl-click opens them in terminals that support it. `http(s)`, `mailto`, `ftp` and `file` targets pass through (non-ASCII percent-encoded); relative paths resolve against the Markdown file's directory into `file://` URLs; `#anchors` and other schemes stay plain text. A cell carries its target as `CellStyle::link`, an interned `LinkId`, and `ui::diff::draw_diff` wraps each run in `ESC ]8;id=gargo-N;URL` so a link wrapped across rows highlights as one; an explicit link wins over URLs detected in the row text.
 

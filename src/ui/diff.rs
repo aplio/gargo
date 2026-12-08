@@ -13,7 +13,10 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::ui::framework::style::{CellStyle, apply_style};
 use crate::ui::framework::surface::Surface;
-use crate::ui::url::{UrlSpan, find_web_url_spans, write_hyperlink_close, write_hyperlink_open};
+use crate::ui::url::{
+    UrlSpan, find_web_url_spans, write_hyperlink_close, write_hyperlink_open,
+    write_hyperlink_open_with_id,
+};
 
 struct RowUrlMap {
     text: String,
@@ -146,13 +149,23 @@ pub fn draw_diff(prev: &Surface, curr: &Surface, stdout: &mut impl Write) -> io:
                 last_style = Some(style);
             }
 
-            let url_for_cell = row_urls.url_for_col(x);
+            // An explicit link (e.g. Markdown `[text](url)`) wins over a URL
+            // detected in the row's text. Its id parameter lets terminals
+            // treat the pieces of a wrapped link as one hyperlink.
+            let explicit = style.link.map(|id| (id.url(), id.get()));
+            let url_for_cell = match &explicit {
+                Some((url, _)) => Some(&**url),
+                None => row_urls.url_for_col(x),
+            };
             if active_url.as_deref() != url_for_cell {
                 if active_url.take().is_some() {
                     write_hyperlink_close(stdout)?;
                 }
                 if let Some(url) = url_for_cell {
-                    write_hyperlink_open(stdout, url)?;
+                    match &explicit {
+                        Some((_, id)) => write_hyperlink_open_with_id(stdout, url, *id)?,
+                        None => write_hyperlink_open(stdout, url)?,
+                    }
                     active_url = Some(url.to_string());
                 }
             }
@@ -184,6 +197,34 @@ pub fn draw_diff(prev: &Surface, curr: &Surface, stdout: &mut impl Write) -> io:
 mod tests {
     use super::*;
     use crate::ui::framework::surface::Surface;
+
+    #[test]
+    fn draw_diff_wraps_explicit_cell_links_with_id() {
+        let prev = Surface::new(20, 1);
+        let mut curr = Surface::new(20, 1);
+        let id = crate::ui::framework::style::LinkId::intern("https://example.com/x").unwrap();
+        curr.put_str(0, 0, "see ", &CellStyle::default());
+        curr.put_str(
+            4,
+            0,
+            "docs",
+            &CellStyle {
+                link: Some(id),
+                ..CellStyle::default()
+            },
+        );
+        let mut out = Vec::new();
+        draw_diff(&prev, &curr, &mut out).expect("draw diff");
+        let rendered = String::from_utf8(out).expect("utf8");
+        let open = format!(
+            "\u{1b}]8;id=gargo-{};https://example.com/x\u{1b}\\",
+            id.get()
+        );
+        assert!(
+            rendered.contains(&format!("{open}docs\u{1b}]8;;\u{1b}\\")),
+            "got: {rendered:?}"
+        );
+    }
 
     #[test]
     fn draw_diff_wraps_detected_web_urls_in_osc8_hyperlinks() {

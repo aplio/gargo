@@ -99,17 +99,20 @@ pub fn render_markdown(
     theme: &Theme,
     langs: &LanguageRegistry,
 ) -> Vec<MdLine> {
-    render_markdown_with_images(src, width, theme, langs, None)
+    render_markdown_with_images(src, width, theme, langs, None, None)
 }
 
 /// Like [`render_markdown`], laying out paragraphs that hold a single image
-/// as kitty placeholder rows when `images` resolves the image.
+/// as kitty placeholder rows when `images` resolves the image. Relative link
+/// targets resolve against `link_base` (the document's directory) into
+/// `file://` hyperlinks.
 pub fn render_markdown_with_images(
     src: &str,
     width: usize,
     theme: &Theme,
     langs: &LanguageRegistry,
     images: Option<ImageLookup>,
+    link_base: Option<&Path>,
 ) -> Vec<MdLine> {
     let width = width.max(1);
     let arena = Arena::new();
@@ -122,6 +125,7 @@ pub fn render_markdown_with_images(
         langs,
         src_line: 0,
         images,
+        link_base,
     };
     r.blocks(root, &[], &[], false, 0);
     // Drop trailing blank rows left by block spacing.
@@ -134,7 +138,8 @@ pub fn render_markdown_with_images(
 struct Styles {
     base: CellStyle,
     dim: CellStyle,
-    heading: CellStyle,
+    /// Indexed by heading level - 1.
+    headings: [HeadingStyle; 6],
     rule: CellStyle,
     code_bg: Color,
     link: CellStyle,
@@ -151,11 +156,7 @@ impl Styles {
                 fg: Some(ui.dim),
                 ..CellStyle::default()
             },
-            heading: CellStyle {
-                fg: Some(ui.accent),
-                bold: true,
-                ..CellStyle::default()
-            },
+            headings: std::array::from_fn(|i| HeadingStyle::resolve(theme, i as u8 + 1)),
             rule: CellStyle {
                 fg: Some(ui.faint),
                 ..CellStyle::default()
@@ -178,6 +179,150 @@ impl Styles {
     }
 }
 
+/// Fully resolved look of one heading level: the built-in default for the
+/// level with `[theme.markdown.hN]` layered on top.
+#[derive(Debug, Clone)]
+struct HeadingStyle {
+    text: CellStyle,
+    marker: String,
+    marker_style: CellStyle,
+    rule: Option<char>,
+    rule_style: CellStyle,
+    rule_full_width: bool,
+    margin_top: usize,
+    margin_bottom: usize,
+}
+
+impl HeadingStyle {
+    fn resolve(theme: &Theme, level: u8) -> Self {
+        use crate::syntax::theme::parse_color;
+        let ui = &theme.ui;
+        let fg = match level {
+            1 | 2 => ui.accent,
+            3 => ui.info,
+            4 => ui.warning,
+            5 => ui.text,
+            _ => ui.dim,
+        };
+        let mut text = CellStyle {
+            fg: Some(fg),
+            bold: true,
+            italic: level >= 6,
+            ..CellStyle::default()
+        };
+        let cfg = theme.markdown.heading(level);
+        if let Some(c) = cfg.fg.as_deref().and_then(parse_color) {
+            text.fg = Some(c);
+        }
+        if let Some(c) = cfg.bg.as_deref().and_then(parse_color) {
+            text.bg = Some(c);
+        }
+        if let Some(b) = cfg.bold {
+            text.bold = b;
+        }
+        if let Some(b) = cfg.italic {
+            text.italic = b;
+        }
+        if let Some(b) = cfg.underline {
+            text.underlined = b;
+        }
+        let marker = cfg.marker.clone().unwrap_or_else(|| {
+            if level >= 3 {
+                format!("{} ", "#".repeat(level as usize))
+            } else {
+                String::new()
+            }
+        });
+        let marker_style = CellStyle {
+            fg: Some(ui.faint),
+            bold: false,
+            italic: false,
+            underlined: false,
+            ..text
+        };
+        let rule = match cfg.rule.as_deref() {
+            None => match level {
+                1 => Some('━'),
+                2 => Some('─'),
+                _ => None,
+            },
+            Some("none") | Some("") => None,
+            Some("heavy") => Some('━'),
+            Some("light") => Some('─'),
+            Some("double") => Some('═'),
+            Some("dashed") => Some('╌'),
+            Some(other) => other.chars().next().filter(|c| char_display_width(*c) == 1),
+        };
+        let rule_fg = cfg
+            .rule_fg
+            .as_deref()
+            .and_then(parse_color)
+            .unwrap_or(if level == 1 { fg } else { ui.faint });
+        Self {
+            text,
+            marker,
+            marker_style,
+            rule,
+            rule_style: CellStyle {
+                fg: Some(rule_fg),
+                ..CellStyle::default()
+            },
+            rule_full_width: cfg.rule_full_width.unwrap_or(false),
+            margin_top: cfg.margin_top.unwrap_or(0).min(8),
+            margin_bottom: cfg.margin_bottom.unwrap_or(0).min(8),
+        }
+    }
+}
+
+/// Turn a Markdown link destination into a URL for an OSC 8 hyperlink.
+/// Web, mail and file URLs pass through; relative paths resolve against
+/// `base` into `file://` URLs. In-page anchors and other schemes get none.
+fn hyperlink_target(url: &str, base: Option<&Path>) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() || url.starts_with('#') {
+        return None;
+    }
+    let scheme_end = url.find(':').filter(|&i| {
+        i > 1
+            && url[..i]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    if let Some(i) = scheme_end {
+        let scheme = url[..i].to_ascii_lowercase();
+        return matches!(
+            scheme.as_str(),
+            "http" | "https" | "mailto" | "file" | "ftp"
+        )
+        .then(|| percent_encode_url(url));
+    }
+    // A local path: drop the fragment/query and resolve it.
+    let path_part = url.split(['#', '?']).next().unwrap_or(url);
+    let decoded = path_part.replace("%20", " ");
+    let rel = Path::new(&decoded);
+    let path = if rel.is_absolute() {
+        rel.to_path_buf()
+    } else {
+        base?.join(rel)
+    };
+    let path = path.to_str()?;
+    Some(format!("file://{}", percent_encode_url(path)))
+}
+
+/// Percent-encode bytes that may not appear raw in an OSC 8 URI (spaces,
+/// non-ASCII). Existing `%XX` escapes are left alone.
+fn percent_encode_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for b in url.bytes() {
+        if (0x21..=0x7e).contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 struct Renderer<'t> {
     out: Vec<MdLine>,
     width: usize,
@@ -187,6 +332,7 @@ struct Renderer<'t> {
     /// Source line stamped onto rows as they are pushed.
     src_line: usize,
     images: Option<ImageLookup<'t>>,
+    link_base: Option<&'t Path>,
 }
 
 fn span(text: impl Into<String>, style: CellStyle) -> MdSpan {
@@ -291,34 +437,48 @@ impl<'t> Renderer<'t> {
                 self.wrap_runs(&runs, first, rest);
             }
             NodeValue::Heading(h) => {
-                let mut runs = Vec::new();
-                let style = self.styles.heading;
-                if h.level >= 3 {
-                    runs.push(span(
-                        format!("{} ", "#".repeat(h.level as usize)),
-                        self.styles.dim,
-                    ));
+                let hs = self.styles.headings[(h.level.clamp(1, 6) - 1) as usize].clone();
+                if !self.out.is_empty() {
+                    for _ in 0..hs.margin_top {
+                        self.blank(rest);
+                    }
                 }
-                runs.extend(self.inlines(node, style));
+                let mut runs = Vec::new();
+                if !hs.marker.is_empty() {
+                    runs.push(span(hs.marker.clone(), hs.marker_style));
+                }
+                runs.extend(self.inlines(node, hs.text));
                 let start = self.out.len();
                 self.wrap_runs(&runs, first, rest);
-                if h.level <= 2 && self.out.len() > start {
-                    let ch = if h.level == 1 { '━' } else { '─' };
-                    let w = self
-                        .out
-                        .iter()
-                        .skip(start)
-                        .map(|l| spans_width(&l.spans).saturating_sub(spans_width(rest)))
-                        .max()
-                        .unwrap_or(0)
-                        .max(1);
+                if hs.text.bg.is_some() {
+                    let fill = CellStyle {
+                        bg: hs.text.bg,
+                        ..CellStyle::default()
+                    };
+                    for line in &mut self.out[start..] {
+                        line.fill = fill;
+                    }
+                }
+                if let Some(ch) = hs.rule
+                    && self.out.len() > start
+                {
                     let avail = self.width.saturating_sub(spans_width(rest)).max(1);
+                    let w = if hs.rule_full_width {
+                        avail
+                    } else {
+                        self.out
+                            .iter()
+                            .skip(start)
+                            .map(|l| spans_width(&l.spans).saturating_sub(spans_width(rest)))
+                            .max()
+                            .unwrap_or(0)
+                            .max(1)
+                    };
                     let rule = ch.to_string().repeat(w.min(avail));
-                    self.push_line(
-                        rest,
-                        vec![span(rule, self.styles.rule)],
-                        CellStyle::default(),
-                    );
+                    self.push_line(rest, vec![span(rule, hs.rule_style)], CellStyle::default());
+                }
+                for _ in 0..hs.margin_bottom {
+                    self.blank(rest);
                 }
             }
             NodeValue::CodeBlock(cb) => {
@@ -762,9 +922,16 @@ impl<'t> Renderer<'t> {
                 }
             }
             NodeValue::Link(_) | NodeValue::WikiLink(_) => {
+                let target = match &value {
+                    NodeValue::Link(l) => hyperlink_target(&l.url, self.link_base),
+                    _ => None,
+                };
                 let link = CellStyle {
                     fg: self.styles.link.fg,
                     underlined: true,
+                    link: target
+                        .as_deref()
+                        .and_then(crate::ui::framework::style::LinkId::intern),
                     ..style
                 };
                 for c in node.children() {
@@ -1056,6 +1223,7 @@ impl MarkdownCache {
                 theme,
                 LanguageRegistry::shared(),
                 images,
+                base_dir,
             );
             self.key = Some(key);
             self.images_checked_at = looked_up.get().then(std::time::Instant::now);
@@ -1318,7 +1486,7 @@ mod tests {
             })
         };
         let src = "before\n\n![alt](pic.png)\n\nafter ![x](pic.png)\n";
-        let lines = render_markdown_with_images(src, 10, &theme, &langs, Some(&lookup));
+        let lines = render_markdown_with_images(src, 10, &theme, &langs, Some(&lookup), None);
         let image_rows: Vec<&MdLine> = lines.iter().filter(|l| l.image.is_some()).collect();
         // 40x20 px into 10 cols: 10 cols x 2.5 -> 2 rows (cells ~2:1).
         let id = crate::ui::image::sized_image_id(77, 10, 2);
@@ -1360,7 +1528,7 @@ mod tests {
             })
         };
         let image_at = |w: usize| {
-            render_markdown_with_images("![a](p.png)", w, &theme, &langs, Some(&lookup))[0]
+            render_markdown_with_images("![a](p.png)", w, &theme, &langs, Some(&lookup), None)[0]
                 .image
                 .unwrap()
         };
@@ -1415,7 +1583,8 @@ mod tests {
         let theme = Theme::dark();
         let langs = LanguageRegistry::new();
         let lookup = |_: &str| None;
-        let lines = render_markdown_with_images("![alt](a.png)", 20, &theme, &langs, Some(&lookup));
+        let lines =
+            render_markdown_with_images("![alt](a.png)", 20, &theme, &langs, Some(&lookup), None);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text(), "[image: alt]");
     }
@@ -1449,6 +1618,130 @@ mod tests {
         );
         // Clipped at the 4-column width.
         assert_eq!(surface.get(4, 0).symbol, " ");
+    }
+
+    fn link_url_at(lines: &[MdLine], text: &str) -> Option<String> {
+        lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .find(|s| s.text.contains(text))
+            .and_then(|s| s.style.link)
+            .map(|id| id.url().to_string())
+    }
+
+    #[test]
+    fn links_carry_osc8_targets() {
+        let theme = Theme::dark();
+        let langs = LanguageRegistry::new();
+        let src = "[web](https://example.com/a b) [rel](docs/guide.md#x) [anchor](#top) \
+                   [js](javascript:alert(1)) <https://auto.example>";
+        let lines =
+            render_markdown_with_images(src, 200, &theme, &langs, None, Some(Path::new("/repo")));
+        // comrak keeps `https://example.com/a b` out (space ends the dest),
+        // so check the plain cases precisely.
+        assert_eq!(
+            link_url_at(&lines, "rel").as_deref(),
+            Some("file:///repo/docs/guide.md")
+        );
+        assert_eq!(link_url_at(&lines, "anchor"), None);
+        assert_eq!(link_url_at(&lines, "js"), None);
+        assert_eq!(
+            link_url_at(&lines, "auto.example").as_deref(),
+            Some("https://auto.example")
+        );
+    }
+
+    #[test]
+    fn hyperlink_targets_are_sanitized() {
+        assert_eq!(
+            hyperlink_target("https://例え.jp/パス", None).as_deref(),
+            Some("https://%E4%BE%8B%E3%81%88.jp/%E3%83%91%E3%82%B9")
+        );
+        assert_eq!(
+            hyperlink_target("mailto:a@b.c", None).as_deref(),
+            Some("mailto:a@b.c")
+        );
+        assert_eq!(hyperlink_target("other.md", None), None);
+        assert_eq!(
+            hyperlink_target("/abs/my%20file.md", None).as_deref(),
+            Some("file:///abs/my%20file.md")
+        );
+        assert!(crate::ui::framework::style::LinkId::intern("https://x/\x1b]8;;").is_none());
+    }
+
+    #[test]
+    fn heading_levels_get_distinct_default_styles() {
+        let theme = Theme::gargo_dark();
+        let langs = LanguageRegistry::new();
+        let lines = render_markdown(
+            "# A\n\n## B\n\n### C\n\n#### D\n\n###### F",
+            30,
+            &theme,
+            &langs,
+        );
+        let style_of = |t: &str| {
+            lines
+                .iter()
+                .flat_map(|l| &l.spans)
+                .find(|s| s.text == t)
+                .map(|s| s.style)
+                .unwrap()
+        };
+        assert_eq!(style_of("A").fg, Some(theme.ui.accent));
+        assert_eq!(style_of("C").fg, Some(theme.ui.info));
+        assert_eq!(style_of("D").fg, Some(theme.ui.warning));
+        assert!(style_of("F").italic);
+        let texts: Vec<String> = lines.iter().map(MdLine::text).collect();
+        assert_eq!(texts[1], "━");
+        assert_eq!(texts[4], "─");
+        assert_eq!(texts[6], "### C");
+    }
+
+    #[test]
+    fn heading_config_overrides_apply() {
+        let mut theme = Theme::gargo_dark();
+        theme.markdown.h2 = crate::config::MarkdownHeadingConfig {
+            fg: Some("#ff0000".into()),
+            bg: Some("#000080".into()),
+            underline: Some(true),
+            marker: Some("▍ ".into()),
+            rule: Some("double".into()),
+            rule_full_width: Some(true),
+            margin_top: Some(1),
+            margin_bottom: Some(1),
+            ..Default::default()
+        };
+        theme.markdown.h3.rule = Some("=".into());
+        let langs = LanguageRegistry::new();
+        let lines = render_markdown("text\n\n## Title\n\n### Sub\n\nbody", 12, &theme, &langs);
+        let texts: Vec<String> = lines.iter().map(MdLine::text).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "text",
+                "",
+                "",
+                "▍ Title",
+                "════════════",
+                "",
+                "",
+                "### Sub",
+                "=======",
+                "",
+                "body"
+            ]
+        );
+        let title = lines[3].spans.iter().find(|s| s.text == "Title").unwrap();
+        assert_eq!(title.style.fg, Some(Color::Rgb { r: 255, g: 0, b: 0 }));
+        assert!(title.style.underlined);
+        assert_eq!(
+            lines[3].fill.bg,
+            Some(Color::Rgb {
+                r: 0,
+                g: 0,
+                b: 0x80
+            })
+        );
     }
 
     #[test]

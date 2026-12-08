@@ -163,6 +163,61 @@ pub struct ThemeConfig {
     /// `preset`/`captures` above; the web editor renders in a browser with its
     /// own light/dark palettes and chrome, configured here.
     pub editor: ThemeEditorConfig,
+    /// Styling of the terminal Markdown preview (`[theme.markdown]`).
+    pub markdown: ThemeMarkdownConfig,
+}
+
+/// `[theme.markdown]`: per-level heading styles for the terminal Markdown
+/// preview (`[theme.markdown.h1]` … `[theme.markdown.h6]`). Anything left
+/// out keeps the built-in look for that level, which follows the theme's UI
+/// colors.
+#[derive(Debug, Deserialize, Serialize, Default, Clone, PartialEq, Eq, Hash)]
+#[serde(default)]
+pub struct ThemeMarkdownConfig {
+    pub h1: MarkdownHeadingConfig,
+    pub h2: MarkdownHeadingConfig,
+    pub h3: MarkdownHeadingConfig,
+    pub h4: MarkdownHeadingConfig,
+    pub h5: MarkdownHeadingConfig,
+    pub h6: MarkdownHeadingConfig,
+}
+
+impl ThemeMarkdownConfig {
+    /// Settings for heading `level` (1–6; out-of-range levels clamp).
+    pub fn heading(&self, level: u8) -> &MarkdownHeadingConfig {
+        match level {
+            0 | 1 => &self.h1,
+            2 => &self.h2,
+            3 => &self.h3,
+            4 => &self.h4,
+            5 => &self.h5,
+            _ => &self.h6,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Default, Clone, PartialEq, Eq, Hash)]
+#[serde(default)]
+pub struct MarkdownHeadingConfig {
+    /// Text color: `#rrggbb` or an ANSI name.
+    pub fg: Option<String>,
+    /// Background color behind the heading text (the whole row).
+    pub bg: Option<String>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    /// Text drawn before the heading, e.g. `"## "` or `"▍ "`. `""` for none.
+    pub marker: Option<String>,
+    /// Rule under the heading: `"heavy"` (━), `"light"` (─), `"double"` (═),
+    /// `"dashed"` (╌), `"none"`, or any single character to repeat.
+    pub rule: Option<String>,
+    /// Rule color; defaults to the heading color for h1 and faint otherwise.
+    pub rule_fg: Option<String>,
+    /// Extend the rule to the full preview width instead of the text width.
+    pub rule_full_width: Option<bool>,
+    /// Extra blank rows above / below the heading.
+    pub margin_top: Option<usize>,
+    pub margin_bottom: Option<usize>,
 }
 
 /// Theme for the browser editor served by `gargo server`. Mirrors the terminal
@@ -317,6 +372,7 @@ impl Default for ThemeConfig {
             captures: HashMap::new(),
             ui: ThemeUiConfig::default(),
             editor: ThemeEditorConfig::default(),
+            markdown: ThemeMarkdownConfig::default(),
         }
     }
 }
@@ -480,6 +536,30 @@ mod tests {
         assert!(cfg.theme.captures.is_empty());
         assert_eq!(cfg.theme.ui.markdown_link_hover_bg, None);
         assert_eq!(cfg.theme.ui.markdown_link_hover_selected_bg, None);
+    }
+
+    #[test]
+    fn parses_markdown_heading_styles() {
+        let cfg: Config = toml::from_str(
+            r##"
+[theme.markdown.h1]
+fg = "#ff8800"
+rule = "double"
+margin_top = 1
+
+[theme.markdown.h3]
+marker = "▸ "
+underline = true
+"##,
+        )
+        .unwrap();
+        let md = &cfg.theme.markdown;
+        assert_eq!(md.h1.fg.as_deref(), Some("#ff8800"));
+        assert_eq!(md.h1.rule.as_deref(), Some("double"));
+        assert_eq!(md.h1.margin_top, Some(1));
+        assert_eq!(md.heading(3).marker.as_deref(), Some("▸ "));
+        assert_eq!(md.heading(3).underline, Some(true));
+        assert_eq!(md.heading(2), &MarkdownHeadingConfig::default());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::config::{Config, ThemeCaptureConfig, ThemeConfig, ThemeUiConfig};
+use crate::config::{Config, ThemeCaptureConfig, ThemeConfig, ThemeMarkdownConfig, ThemeUiConfig};
 use crate::syntax::ui_colors::UiColors;
 use crossterm::style::Color;
 
@@ -19,6 +19,9 @@ pub struct Theme {
     pub ui: UiColors,
     markdown_link_hover_bg: Color,
     markdown_link_hover_selected_bg: Color,
+    /// `[theme.markdown]` overrides, resolved against `ui` at render time so
+    /// the built-in heading look follows whichever preset is active.
+    pub markdown: ThemeMarkdownConfig,
 }
 
 impl Theme {
@@ -593,6 +596,7 @@ impl Theme {
             self.apply_capture_override(capture, override_style);
         }
         self.apply_ui_overrides(&theme_config.ui);
+        self.markdown = theme_config.markdown.clone();
     }
 
     fn from_entries(entries: Vec<(&'static str, Style)>) -> Self {
@@ -605,6 +609,7 @@ impl Theme {
             ui: UiColors::dark(),
             markdown_link_hover_bg: Color::DarkGrey,
             markdown_link_hover_selected_bg: Color::Grey,
+            markdown: ThemeMarkdownConfig::default(),
         }
     }
 
@@ -705,6 +710,7 @@ impl Theme {
             self.markdown_link_hover_bg, self.markdown_link_hover_selected_bg
         )
         .hash(&mut h);
+        self.markdown.hash(&mut h);
         h.finish()
     }
 
@@ -748,7 +754,7 @@ fn normalize_preset_name(name: &str) -> &'static str {
         .unwrap_or("")
 }
 
-fn parse_color(input: &str) -> Option<Color> {
+pub fn parse_color(input: &str) -> Option<Color> {
     if let Some(hex) = input.strip_prefix('#')
         && hex.len() == 6
     {

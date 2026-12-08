@@ -392,23 +392,7 @@ impl Compositor {
             };
             if self.is_markdown_preview_window(pane.window_id) && Self::previews_as_markdown(buffer)
             {
-                // The source pane the preview scrolls with: prefer the
-                // focused one when the buffer is shown more than once.
-                let sources = layout.panes.iter().filter(|p| {
-                    p.buffer_id == pane.buffer_id && !self.is_markdown_preview_window(p.window_id)
-                });
-                let source_rect = sources
-                    .clone()
-                    .find(|p| p.window_id == focused_window)
-                    .or_else(|| sources.clone().next())
-                    .map(|p| p.rect);
-                self.render_markdown_preview_pane(
-                    ctx,
-                    pane.window_id,
-                    buffer,
-                    pane.rect,
-                    source_rect,
-                );
+                self.render_markdown_preview_pane(ctx, pane.window_id, buffer, pane.rect);
                 continue;
             }
             let is_focused = pane.window_id == focused_window;
